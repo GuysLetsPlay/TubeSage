@@ -1063,9 +1063,11 @@ class MainWindow(QMainWindow):
         self.speed_apply_restart_button.setToolTip(
             "Apply this speed and restart active downloads so they use it.")
         self.speed_apply_restart_button.clicked.connect(self._apply_speed_limit_restart)
-        self.speed_apply_new_button = QPushButton("Apply when new download starts")
+        self.speed_apply_new_button = QPushButton("Apply to next episode / VOD")
         self.speed_apply_new_button.setToolTip(
-            "Use this speed for downloads started from now on. Running downloads keep their current speed.")
+            "Keep the current episode's checkpoint jobs at their current limit, then apply this limit "
+            "to the next episode or whole-VOD transfer. For a limited checkpoint episode, the "
+            "configured rate is shared across all concurrent checkpoints.")
         self.speed_apply_new_button.clicked.connect(self._apply_speed_limit_for_new_downloads)
         self.speed_remove_button = QPushButton("Remove Limit")
         self.speed_remove_button.setToolTip(
@@ -1421,7 +1423,7 @@ class MainWindow(QMainWindow):
 
     def _refresh_speed_limit_status(self, message: str = ""):
         value = int(SETTINGS.get("download_speed_limit_kbs", 0))
-        text = f"Configured limit for new downloads: {self._speed_limit_label(value)}."
+        text = f"Configured limit for next episode/VOD: {self._speed_limit_label(value)}."
         active_limits = [int(worker.job.speed_limit_kbs)
                          for worker in self.workers.values()
                          if worker.isRunning() and worker.job.state == "downloading"]
@@ -1613,7 +1615,7 @@ class MainWindow(QMainWindow):
         if self.archive_worker and self.archive_worker.isRunning():
             self.archive_worker.set_speed_limit_for_next_download(value)
         self._refresh_speed_limit_status(
-            f"Applied {self._speed_limit_label(value)} for new downloads.")
+            f"Will apply {self._speed_limit_label(value)} to the next episode or whole-VOD transfer.")
 
     def _apply_speed_limit_restart(self):
         value = int(self.download_speed_limit.value())

@@ -465,7 +465,9 @@ class _RateLimitedConnectProxy:
 
     def __init__(self, bytes_per_second: int):
         self._rate = max(1, int(bytes_per_second))
-        self._burst = max(16 * 1024, min(self._rate // 10, 256 * 1024))
+        # Keep the burst proportional to the configured rate. A fixed 16 KiB
+        # minimum effectively allowed a 1 KB/s limit to burst for many seconds.
+        self._burst = max(1, min(self._rate // 10, 256 * 1024))
         self._tokens = float(self._burst)
         self._last_refill = time.monotonic()
         self._rate_lock = threading.Lock()
@@ -484,7 +486,7 @@ class _RateLimitedConnectProxy:
     def set_rate(self, bytes_per_second: int):
         with self._rate_lock:
             self._rate = max(1, int(bytes_per_second))
-            self._burst = max(16 * 1024, min(self._rate // 10, 256 * 1024))
+            self._burst = max(1, min(self._rate // 10, 256 * 1024))
             self._tokens = min(self._tokens, float(self._burst))
 
     def _take_tokens(self, amount: int):
@@ -620,6 +622,7 @@ class ArchiveDownloadWorker(QThread):
         self.speed_limit_kbs = max(0, int(speed_limit_kbs))
         self.window_finish = window_finish
         self._next_download_speed_limit_kbs: int | None = None
+        self._speed_limit_lock = threading.Lock()
         self._cancel = False
         self._pause_requested = False
         self._processes: set[subprocess.Popen] = set()
@@ -648,8 +651,16 @@ class ArchiveDownloadWorker(QThread):
         self._current_segment = -1
 
     def set_speed_limit_for_next_download(self, speed_limit_kbs: int) -> None:
-        """Stage a new limit for the next six-hour archive segment."""
-        self._next_download_speed_limit_kbs = max(0, int(speed_limit_kbs))
+        """Stage a limit for the next episode or whole-VOD transfer."""
+        with self._speed_limit_lock:
+            self._next_download_speed_limit_kbs = max(0, int(speed_limit_kbs))
+
+    def _apply_staged_speed_limit(self) -> None:
+        with self._speed_limit_lock:
+            if self._next_download_speed_limit_kbs is None:
+                return
+            self.speed_limit_kbs = self._next_download_speed_limit_kbs
+            self._next_download_speed_limit_kbs = None
 
     def _http_proxy_for_limit(self) -> str | None:
         if self.speed_limit_kbs <= 0:
@@ -1139,9 +1150,7 @@ class ArchiveDownloadWorker(QThread):
         if not output.is_file() or not output.stat().st_size:
             if not self._wait_for_window():
                 return "", False
-            if self._next_download_speed_limit_kbs is not None:
-                self.speed_limit_kbs = self._next_download_speed_limit_kbs
-                self._next_download_speed_limit_kbs = None
+            self._apply_staged_speed_limit()
             for segment in range(count):
                 if segment not in vod.get("segments_done", []) and segment not in vod.get("segments_uploaded", []):
                     self.segment_started.emit(str(vod["id"]), segment, count)
@@ -1178,9 +1187,6 @@ class ArchiveDownloadWorker(QThread):
                 continue
             if not self._wait_for_window():
                 return "", self._window_closed.is_set()
-            if self._next_download_speed_limit_kbs is not None:
-                self.speed_limit_kbs = self._next_download_speed_limit_kbs
-                self._next_download_speed_limit_kbs = None
             self.segment_started.emit(str(vod["id"]), segment, count)
             start = segment * SEGMENT_SECONDS
             segment_duration = min(SEGMENT_SECONDS, duration - start)
@@ -1362,9 +1368,7 @@ class ArchiveDownloadWorker(QThread):
                     break
                 if segment in vod.get("segments_done", []) or segment in vod.get("segments_uploaded", []):
                     continue
-                if self._next_download_speed_limit_kbs is not None:
-                    self.speed_limit_kbs = self._next_download_speed_limit_kbs
-                    self._next_download_speed_limit_kbs = None
+                self._apply_staged_speed_limit()
                 if self.max_bytes and directory_size(self.output_root) >= self.max_bytes:
                     failed = "Storage allowance reached"
                     break
@@ -1399,14 +1403,21 @@ class ArchiveDownloadWorker(QThread):
                     concurrency = min(CONCURRENT_CHECKPOINTS, len(jobs))
                     if self.speed_limit_kbs:
                         concurrency = min(concurrency, max(1, self.speed_limit_kbs))
-                    per_checkpoint_limit = (
-                        max(1, self.speed_limit_kbs // concurrency)
-                        if self.speed_limit_kbs else 0)
+                    if self.speed_limit_kbs:
+                        per_checkpoint_base, extra_kbs = divmod(
+                            self.speed_limit_kbs, concurrency)
+                    else:
+                        per_checkpoint_base, extra_kbs = 0, 0
                     with ThreadPoolExecutor(max_workers=concurrency) as pool:
                         futures = {}
                         for checkpoint, chunk_path in jobs:
                             chunk_start = start + checkpoint * CHECKPOINT_SECONDS
                             chunk_finish = min(finish, chunk_start + CHECKPOINT_SECONDS)
+                            # Distribute every configured KB/s across the active
+                            # jobs; floor division alone silently lost the remainder.
+                            per_checkpoint_limit = (
+                                per_checkpoint_base + int(len(futures) < extra_kbs)
+                                if self.speed_limit_kbs else 0)
                             future = pool.submit(
                                 self._download_checkpoint, exe, vod, segment, checkpoint,
                                 chunk_start, chunk_finish, workspace, per_checkpoint_limit)
