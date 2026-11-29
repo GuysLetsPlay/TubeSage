@@ -437,6 +437,7 @@ class MainWindow(QMainWindow):
         self._resume_after_pause = False
         self._speed_restart_jobs: set[str] = set()
         self._archive_manual_priority: dict | None = None
+        self._archive_restart_pending: dict | None = None
         self._archive_checkpoint_times: dict[tuple[str, int, int], float] = {}
         self.archive_timer = QTimer(self)
         self.archive_timer.setInterval(30_000)
@@ -2076,9 +2077,26 @@ class MainWindow(QMainWindow):
                     lambda _checked=False, vid=vod_id, seg=segment:
                     self._archive_queue_segment(vid, seg))
                 actions_layout.addWidget(next_button)
+                restart_button = QPushButton("Restart from beginning")
+                restart_button.setEnabled(not local_import and segment not in uploaded)
+                restart_button.setToolTip(
+                    "Delete this episode's partial files and checkpoints, then start this episode again from 00:00.")
+                restart_button.clicked.connect(
+                    lambda _checked=False, vid=vod_id, seg=segment:
+                    self._archive_restart_segment(vid, seg))
+                actions_layout.addWidget(restart_button)
                 delete_button = QPushButton("Delete")
-                delete_button.setEnabled(self.archive_worker is None
-                                         or not self.archive_worker.isRunning())
+                active_segment = self._archive_settings().get("active_segment")
+                is_active_segment = (
+                    isinstance(active_segment, dict)
+                    and str(active_segment.get("vod_id")) == vod_id
+                    and int(active_segment.get("segment", -1)) == segment
+                    and self.archive_worker is not None
+                    and self.archive_worker.isRunning())
+                delete_button.setEnabled(not is_active_segment)
+                if is_active_segment:
+                    delete_button.setToolTip(
+                        "Pause or restart this active episode before deleting its files.")
                 delete_button.clicked.connect(
                     lambda _checked=False, vid=vod_id, seg=segment:
                     self._archive_delete_segment(vid, seg))
@@ -2223,14 +2241,39 @@ class MainWindow(QMainWindow):
         save_settings(SETTINGS)
         self._refresh_archive_table()
 
+    def _archive_remove_segment_files(self, a: dict, vod: dict, segment: int):
+        folder = twitch_archive.vod_folder(a.get("output_dir", ""), vod)
+        files = twitch_archive.segment_files(folder, vod, segment)
+        workspace = twitch_archive.checkpoint_workspace(folder, segment)
+        errors = []
+        for path in files:
+            try:
+                path.unlink(missing_ok=True)
+            except OSError as exc:
+                errors.append(f"{path.name}: {exc}")
+        if workspace.exists():
+            try:
+                shutil.rmtree(workspace)
+                if not any(workspace.parent.iterdir()):
+                    workspace.parent.rmdir()
+            except OSError as exc:
+                errors.append(f"Checkpoint data: {exc}")
+        return files, workspace, errors
+
     def _archive_delete_segment(self, vod_id: str, segment: int):
         a, vod = self._archive_find_vod(vod_id)
         if not vod:
             return
-        if self.archive_worker and self.archive_worker.isRunning():
-            QMessageBox.information(self, "TubeSage", "Pause downloads before deleting a segment.")
+        active = a.get("active_segment")
+        if (self.archive_worker and self.archive_worker.isRunning()
+                and isinstance(active, dict)
+                and str(active.get("vod_id")) == str(vod_id)
+                and int(active.get("segment", -1)) == int(segment)):
+            QMessageBox.information(
+                self, "TubeSage",
+                "This episode is currently being written. Use Restart from beginning, or pause downloads, before deleting it.")
             return
-        folder = twitch_archive.vod_folder(a["output_dir"], vod)
+        folder = twitch_archive.vod_folder(a.get("output_dir", ""), vod)
         files = twitch_archive.segment_files(folder, vod, segment)
         workspace = twitch_archive.checkpoint_workspace(folder, segment)
         if not files and not workspace.exists():
@@ -2243,18 +2286,11 @@ class MainWindow(QMainWindow):
                                        "\n".join(summary))
         if confirm != QMessageBox.Yes:
             return
-        for path in files:
-            try:
-                path.unlink()
-            except OSError as exc:
-                QMessageBox.warning(self, "TubeSage", f"Could not delete {path.name}: {exc}")
-        if workspace.exists():
-            try:
-                shutil.rmtree(workspace)
-                if not any(workspace.parent.iterdir()):
-                    workspace.parent.rmdir()
-            except OSError as exc:
-                QMessageBox.warning(self, "TubeSage", f"Could not delete checkpoint data: {exc}")
+        _files, _workspace, errors = self._archive_remove_segment_files(a, vod, segment)
+        if errors:
+            QMessageBox.warning(self, "TubeSage", "Some files could not be deleted:\n\n"
+                                + "\n".join(errors))
+            return
         done = {int(i) for i in vod.get("segments_done", [])}
         uploaded = {int(i) for i in vod.get("segments_uploaded", [])}
         if segment not in uploaded:
@@ -2276,6 +2312,80 @@ class MainWindow(QMainWindow):
         SETTINGS["twitch_archive"] = a
         save_settings(SETTINGS)
         self._refresh_archive_table()
+
+    def _archive_restart_segment(self, vod_id: str, segment: int):
+        if self._archive_restart_pending:
+            return
+        a, vod = self._archive_find_vod(vod_id)
+        if not vod or vod.get("source") == "local":
+            return
+        if int(segment) in {int(value) for value in vod.get("segments_uploaded", [])}:
+            QMessageBox.information(
+                self, "TubeSage",
+                "This episode is marked as uploaded. Delete it if you only want to remove the local file.")
+            return
+        folder = twitch_archive.vod_folder(a.get("output_dir", ""), vod)
+        files = twitch_archive.segment_files(folder, vod, segment)
+        workspace = twitch_archive.checkpoint_workspace(folder, segment)
+        summary = [path.name for path in files]
+        if workspace.exists():
+            summary.extend(path.name for path in workspace.iterdir() if path.is_file())
+        detail = "\n".join(summary) if summary else "No existing episode files; this queues a fresh download."
+        answer = QMessageBox.question(
+            self, "Restart episode from the beginning?",
+            f"TubeSage will delete only Episode {segment + 1}'s files and checkpoints, "
+            f"then download it again from the beginning.\n\n{detail}",
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+        if answer != QMessageBox.Yes:
+            return
+        pending = {"vod_id": str(vod_id), "segment": int(segment)}
+        if self.archive_worker and self.archive_worker.isRunning():
+            self._archive_restart_pending = pending
+            self._resume_after_pause = False
+            self.archive_status.setText(
+                f"Stopping archive workers safely before restarting E{segment + 1} from the beginning…")
+            self.archive_worker.pause()
+            return
+        self._archive_apply_restart(pending)
+
+    def _archive_apply_restart(self, pending: dict):
+        vod_id = str(pending["vod_id"])
+        segment = int(pending["segment"])
+        a, vod = self._archive_find_vod(vod_id)
+        if not vod:
+            return
+        _files, _workspace, errors = self._archive_remove_segment_files(a, vod, segment)
+        if errors:
+            vod["status"] = "error"
+            vod["selected"] = False
+            vod["error"] = "Could not clear the episode before restart: " + "; ".join(errors)
+            QMessageBox.warning(self, "TubeSage", vod["error"])
+        else:
+            done = {int(value) for value in vod.get("segments_done", [])}
+            done.discard(segment)
+            vod["segments_done"] = sorted(done)
+            uploaded = {int(value) for value in vod.get("segments_uploaded", [])}
+            uploaded.discard(segment)
+            vod["segments_uploaded"] = sorted(uploaded)
+            vod["status"] = "queued"
+            vod["selected"] = True
+            vod["error"] = ""
+            vod.pop("current_segment", None)
+            self._archive_manual_priority = {"vod_id": vod_id, "segment": segment}
+            self._archive_checkpoint_times = {
+                key: value for key, value in self._archive_checkpoint_times.items()
+                if key[:2] != (vod_id, segment)
+            }
+            self.archive_status.setText(
+                f"E{segment + 1} cleared. It will restart from the beginning.")
+        active = a.get("active_segment")
+        if isinstance(active, dict):
+            a.pop("active_segment", None)
+        SETTINGS["twitch_archive"] = a
+        save_settings(SETTINGS)
+        self._refresh_archive_table()
+        if not errors and not a.get("paused", False):
+            QTimer.singleShot(0, self._archive_tick)
 
     def _archive_set_selection(self, selected: bool):
         a = self._archive_settings()
@@ -2508,6 +2618,12 @@ class MainWindow(QMainWindow):
         if not self.archive_worker or not self.archive_worker.isRunning():
             self.archive_download_speed.setText("Download speed: —")
             self.archive_engine_detail.setText("Download details: —")
+        if self._archive_restart_pending:
+            pending = self._archive_restart_pending
+            self._archive_restart_pending = None
+            self._resume_after_pause = False
+            self._archive_apply_restart(pending)
+            return
         if self._resume_after_pause and not self._archive_settings().get("paused", False):
             self._resume_after_pause = False
             QTimer.singleShot(0, self._archive_tick)

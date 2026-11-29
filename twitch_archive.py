@@ -992,6 +992,11 @@ class ArchiveDownloadWorker(QThread):
                 self.changed.emit(vod["id"], "downloading", "Downloading six-hour segments")
             segment_order = (list(range(count))
                              if not whole_vod_mode else [])
+            priority_segment = vod.get("priority_segment")
+            if (isinstance(priority_segment, int)
+                    and priority_segment in segment_order):
+                segment_order.remove(priority_segment)
+                segment_order.insert(0, priority_segment)
             for segment in segment_order:
                 if self._cancel or not self._wait_for_window():
                     break
