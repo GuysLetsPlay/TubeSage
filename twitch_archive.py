@@ -642,6 +642,7 @@ class ArchiveDownloadWorker(QThread):
         self._storage_full = threading.Event()
         self._segment_failed = threading.Event()
         self._segment_active = threading.Event()
+        self._assembling_segment = threading.Event()
         self._finish_requested = threading.Event()
         self._current_vod: dict | None = None
         self._current_segment = -1
@@ -677,7 +678,8 @@ class ArchiveDownloadWorker(QThread):
 
     def finish_current_episode(self) -> bool:
         """Stop current checkpoint jobs and finalize their contiguous completed prefix."""
-        if not self._segment_active.is_set() or self._cancel or self._pause_requested:
+        if (not self._segment_active.is_set() or self._assembling_segment.is_set()
+                or self._cancel or self._pause_requested):
             return False
         if self._current_vod:
             folder = vod_folder(str(self.output_root), self._current_vod)
@@ -834,6 +836,25 @@ class ArchiveDownloadWorker(QThread):
             self._adapter_receive_rate = max(rates, default=0.0)
             return self._adapter_receive_rate
 
+    @staticmethod
+    def _estimated_checkpoint_bytes_per_second(workspace: Path) -> float:
+        """Estimate media density from completed checkpoints in this VOD."""
+        checkpoints_root = workspace.parent
+        sizes = []
+        try:
+            for path in checkpoints_root.glob("segment-*/checkpoint-*.mp4"):
+                if (path.parent == workspace and path.name.endswith(".part")):
+                    continue
+                if path.is_file():
+                    size = path.stat().st_size
+                    if size > 0:
+                        sizes.append(size)
+        except OSError:
+            return 0.0
+        if not sizes:
+            return 0.0
+        return sum(sizes) / (len(sizes) * CHECKPOINT_SECONDS)
+
     def _wait_for_window(self) -> bool:
         while (not self._cancel and not self._pause_requested
                and not schedule_open(self.start_time, self.end_time)):
@@ -899,6 +920,8 @@ class ArchiveDownloadWorker(QThread):
                 stop_process_tree(process)
             last_size_check = time.monotonic()
             last_rate_check = time.monotonic()
+            last_checkpoint_estimate = time.monotonic()
+            estimated_checkpoint_seconds = 0.0
             while (process.poll() is None and not self._cancel
                    and not self._pause_requested and not self._segment_failed.is_set()
                    and not self._window_closed.is_set() and not self._storage_full.is_set()):
@@ -969,8 +992,25 @@ class ArchiveDownloadWorker(QThread):
                 now = time.monotonic()
                 if rate_key and rate_workspace and now - last_rate_check >= 1.0:
                     rate_mib = self._sample_output_rate(rate_key, rate_workspace, now)
+                    adapter_rate = self._sample_adapter_receive_rate(now)
                     self.download_speed.emit(
-                        f"{max(rate_mib, self._current_process_rate(now), self._sample_adapter_receive_rate(now)):.2f} MiB/s")
+                        f"{max(rate_mib, self._current_process_rate(now), adapter_rate):.2f} MiB/s")
+                    if checkpoint_context and rate_workspace:
+                        media_bytes_per_second = self._estimated_checkpoint_bytes_per_second(
+                            rate_workspace)
+                        with self._rate_lock:
+                            active_checkpoints = max(1, self._rate_users.get(rate_key, 1))
+                        elapsed = max(0.0, now - last_checkpoint_estimate)
+                        last_checkpoint_estimate = now
+                        if media_bytes_per_second > 0 and adapter_rate > 0:
+                            estimated_checkpoint_seconds = min(
+                                max(0.0, checkpoint_context[3] - 1),
+                                estimated_checkpoint_seconds +
+                                elapsed * adapter_rate * (1024 ** 2) /
+                                active_checkpoints / media_bytes_per_second)
+                            self.checkpoint_progress.emit(
+                                checkpoint_context[0], checkpoint_context[1],
+                                checkpoint_context[2], estimated_checkpoint_seconds)
                     last_rate_check = now
             code = process.wait()
             if self._window_closed.is_set():
@@ -1278,6 +1318,8 @@ class ArchiveDownloadWorker(QThread):
         for vod in self.vods:
             if self._cancel or self._pause_requested:
                 break
+            if not vod.get("selected", True):
+                continue
             if self.max_bytes and directory_size(self.output_root) >= self.max_bytes:
                 for candidate in self.vods:
                     self.changed.emit(candidate["id"], "storage-full", "Storage allowance reached")
@@ -1314,6 +1356,8 @@ class ArchiveDownloadWorker(QThread):
                 segment_order.remove(priority_segment)
                 segment_order.insert(0, priority_segment)
             for segment in segment_order:
+                if not vod.get("selected", True):
+                    break
                 if self._cancel or not self._wait_for_window():
                     break
                 if segment in vod.get("segments_done", []) or segment in vod.get("segments_uploaded", []):
@@ -1407,12 +1451,17 @@ class ArchiveDownloadWorker(QThread):
                     assembled_chunks = chunks[:contiguous]
                     if not assembled_chunks:
                         failed = "No complete 15-minute checkpoint was available to finish this episode."
+                    # The flag has already stopped the download workers. Clear it
+                    # before starting ffmpeg to join the safe checkpoint prefix.
+                    self._finish_requested.clear()
                 if (not failed and not self._cancel and not self._pause_requested
                         and (finishing_short or not window_closed)
                         and all(path.is_file() and path.stat().st_size > 0
                                 for path in assembled_chunks)):
+                    self._assembling_segment.set()
                     assembled, assemble_error, window_closed = self._assemble_segment(
                         vod, segment, assembled_chunks, folder, workspace)
+                    self._assembling_segment.clear()
                     segment_assembled = assembled
                     if not assembled and assemble_error:
                         failed = assemble_error
@@ -1422,7 +1471,6 @@ class ArchiveDownloadWorker(QThread):
                                          len(assembled_chunks) * CHECKPOINT_SECONDS)
                     failed = self._rebase_after_early_finish(
                         vod, folder, spans, segment, cutoff, len(assembled_chunks))
-                    self._finish_requested.clear()
                     if not failed:
                         self.segment_rebased.emit(str(vod["id"]), {
                             "segment_lengths": list(vod["segment_lengths"]),

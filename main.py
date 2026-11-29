@@ -1224,7 +1224,7 @@ class MainWindow(QMainWindow):
         archive_actions.addLayout(selection_actions)
         download_actions = QHBoxLayout()
         download_selected = QPushButton("Download selected")
-        download_selected.clicked.connect(self._archive_tick)
+        download_selected.clicked.connect(self._archive_download_selected)
         download_actions.addWidget(download_selected)
         self.archive_pause_button = QPushButton("Pause downloads")
         self.archive_pause_button.clicked.connect(self._archive_pause)
@@ -1588,8 +1588,9 @@ class MainWindow(QMainWindow):
             f"{self._duration_label(segment_seconds)} "
             f"({checkpoint_done}/{checkpoint_total} checkpoints complete)")
         self.archive_media_progress.setToolTip(
-            "Media time is estimated from completed 15-minute checkpoints and "
-            "FFmpeg's current checkpoint timestamp.")
+            "Completed checkpoints are exact. Active checkpoint media time uses FFmpeg timestamps "
+            "when available, with a throughput-based estimate when FFmpeg keeps its output in a "
+            "temporary file that does not grow visibly.")
         self._archive_update_progress_bars(vod, segment)
 
     def _archive_checkpoint_progress(self, vod_id: str, segment: int,
@@ -1602,7 +1603,8 @@ class MainWindow(QMainWindow):
             self._archive_update_media_progress(vod, segment)
 
     def _archive_checkpoint_started(self, vod_id: str, segment: int, checkpoint: int):
-        self._archive_checkpoint_times[(str(vod_id), int(segment), int(checkpoint))] = 0.0
+        key = (str(vod_id), int(segment), int(checkpoint))
+        self._archive_checkpoint_times[key] = 0.0
 
     def _apply_speed_limit_for_new_downloads(self):
         value = int(self.download_speed_limit.value())
@@ -2212,10 +2214,47 @@ class MainWindow(QMainWindow):
             if not a.get("paused", False):
                 self._resume_after_pause = True
                 self.archive_status.setText(
-                    "Selection changed. Saving the current checkpoint, then rescanning selected VODs from the top.")
-                self.archive_worker.pause()
+                    "Selection saved. The active episode will continue; selected VODs will be queued when it finishes.")
+            selected_by_id = {str(vod.get("id")): bool(vod.get("selected", False))
+                              for vod in a.get("vods", [])}
+            for queued_vod in self.archive_worker.vods:
+                vod_id = str(queued_vod.get("id", ""))
+                if vod_id in selected_by_id:
+                    queued_vod["selected"] = selected_by_id[vod_id]
         elif not a.get("paused", False):
             QTimer.singleShot(0, self._archive_tick)
+
+    def _archive_download_selected(self):
+        a = self._archive_settings()
+        checked_ids = set()
+        for row in range(self.archive_table.topLevelItemCount()):
+            item = self.archive_table.topLevelItem(row)
+            if item.checkState(0) == Qt.Checked:
+                checked_ids.add(str(item.data(0, Qt.UserRole)))
+        for vod in a.get("vods", []):
+            if vod.get("source") != "local" and vod.get("status") not in (
+                    "downloaded", "done", "live"):
+                vod["selected"] = str(vod.get("id")) in checked_ids
+                if vod["selected"] and vod.get("status") in ("error", "storage-full"):
+                    vod["status"] = "queued"
+                    vod["error"] = ""
+        SETTINGS["twitch_archive"] = a
+        save_settings(SETTINGS)
+        if a.get("paused", False):
+            self.archive_status.setText(
+                "Selection saved. Choose Resume downloads to start the selected VODs.")
+        elif self.archive_worker and self.archive_worker.isRunning():
+            self._resume_after_pause = True
+            selected_by_id = {str(vod.get("id")): bool(vod.get("selected", False))
+                              for vod in a.get("vods", [])}
+            for queued_vod in self.archive_worker.vods:
+                vod_id = str(queued_vod.get("id", ""))
+                if vod_id in selected_by_id:
+                    queued_vod["selected"] = selected_by_id[vod_id]
+            self.archive_status.setText(
+                "Selection saved. Selected VODs will be queued after the active episode.")
+        else:
+            self._archive_tick()
 
     def _archive_find_vod(self, vod_id: str):
         a = self._archive_settings()
