@@ -39,7 +39,8 @@ import ytdlp_manager as mgr
 import twitch_archive
 import twitch_api
 from downloader import DownloadWorker, Job, MetaWorker
-from twitch_archive import ArchiveDownloadWorker, VodSearchWorker
+from twitch_archive import (ArchiveDownloadWorker, LocalVodImportWorker,
+                            VodSearchWorker)
 
 # file types the "watch now" folder-scan considers playable
 MEDIA_EXTS = {".mp4", ".mkv", ".webm", ".mov", ".avi", ".ts", ".mp3",
@@ -426,6 +427,10 @@ class MainWindow(QMainWindow):
         self.meta_worker: MetaWorker | None = None
         self.archive_search: VodSearchWorker | None = None
         self.archive_worker: ArchiveDownloadWorker | None = None
+        self.archive_import_worker: LocalVodImportWorker | None = None
+        self.archive_import_button: QPushButton | None = None
+        self._archive_imported_count = 0
+        self._archive_import_failed_count = 0
         self.twitch_auth_worker: twitch_api.DeviceAuthorizationWorker | None = None
         self.twitch_metadata_worker: twitch_api.VideoMetadataWorker | None = None
         self.update_worker: app_updater.UpdateWorker | None = None
@@ -1178,6 +1183,8 @@ class MainWindow(QMainWindow):
 
         archive_help = QLabel(
             "TubeSage lists public Twitch archive VODs. Expand a VOD to see its six-hour segments. "
+            "Import downloaded VOD files to split them into the same episodes; the original is kept "
+            "until you delete it from its row. "
             "Completed segment files are checked automatically; check Uploaded after YouTube Studio, "
             "or use that segment's Delete button. Downloads save 15-minute checkpoints inside each six-hour segment, "
             "fetch up to six checkpoints concurrently, and join them without re-encoding. FFmpeg FPS/media speed is "
@@ -1197,6 +1204,11 @@ class MainWindow(QMainWindow):
         find_vods = QPushButton("Find VODs now")
         find_vods.clicked.connect(self._archive_search)
         selection_actions.addWidget(find_vods)
+        self.archive_import_button = QPushButton("Import downloaded VODs")
+        self.archive_import_button.clicked.connect(self._archive_import_local_vods)
+        self.archive_import_button.setToolTip(
+            "Split local video files into six-hour episodes and add them to this list.")
+        selection_actions.addWidget(self.archive_import_button)
         selection_actions.addStretch(1)
         archive_actions.addLayout(selection_actions)
         download_actions = QHBoxLayout()
@@ -1268,7 +1280,7 @@ class MainWindow(QMainWindow):
         al.addWidget(website_group)
         file_group = QGroupBox("3. VOD files")
         file_buttons = QHBoxLayout(file_group)
-        open_vod = QPushButton("Open Twitch VOD")
+        open_vod = QPushButton("Open VOD source")
         open_vod.clicked.connect(self._archive_open_twitch)
         file_buttons.addWidget(open_vod)
         file_buttons.addStretch(1)
@@ -1629,7 +1641,8 @@ class MainWindow(QMainWindow):
         if not token or (self.twitch_metadata_worker and self.twitch_metadata_worker.isRunning()):
             return
         missing = [str(v.get("id")) for v in self._archive_settings().get("vods", [])
-                   if v.get("id") and not v.get("stream_id")]
+                   if v.get("id") and not v.get("stream_id")
+                   and v.get("source") != "local"]
         if not missing:
             self.twitch_auth_status.setText("Connected to Twitch. Stream IDs are up to date.")
             return
@@ -1716,6 +1729,18 @@ class MainWindow(QMainWindow):
                 if (any(path.name.endswith(".part") for path in files)
                         or 0 < checkpoint_done < checkpoint_total):
                     partial_segments.append(segment)
+            if vod.get("source") == "local":
+                for segment in range(count):
+                    files = twitch_archive.segment_files(folder, vod, segment)
+                    if (not any(not path.name.endswith((".part", ".ytdl"))
+                                for path in files)
+                            and segment not in uploaded):
+                        done.discard(segment)
+                if len(done) < count and vod.get("status") in ("downloaded", "done"):
+                    vod["status"] = "paused"
+                    vod["selected"] = False
+                    vod["error"] = (
+                        "An episode file is missing. Re-import the original file to replace it.")
             if partial_segments and vod.get("status") in ("downloading", "paused"):
                 vod["current_segment"] = partial_segments[0]
             vod["segments_done"] = sorted(done)
@@ -1781,6 +1806,86 @@ class MainWindow(QMainWindow):
         if selected:
             self.archive_folder.setText(selected)
             self._save_archive_settings()
+
+    def _archive_import_local_vods(self):
+        if self.archive_import_worker and self.archive_import_worker.isRunning():
+            return
+        if self.archive_worker and self.archive_worker.isRunning():
+            QMessageBox.information(
+                self, "Import downloaded VODs",
+                "Wait until the Twitch archive download has stopped before importing local videos.")
+            return
+        if not mgr.ffmpeg_available():
+            QMessageBox.warning(
+                self, "Import downloaded VODs",
+                "Install ffmpeg in Settings before importing and splitting video files.")
+            return
+        files, _ = QFileDialog.getOpenFileNames(
+            self, "Choose downloaded VOD files", self.archive_folder.text(),
+            "Video files (*.mp4 *.mkv *.mov *.webm *.ts *.avi);;All files (*.*)")
+        if not files:
+            return
+        existing_paths = {
+            str(Path(vod.get("source_path", "")).resolve()).casefold()
+            for vod in self._archive_settings().get("vods", [])
+            if vod.get("source") == "local" and vod.get("source_path")
+        }
+        unique_files = [path for path in files
+                        if str(Path(path).resolve()).casefold() not in existing_paths]
+        if not unique_files:
+            QMessageBox.information(
+                self, "Import downloaded VODs",
+                "These files are already imported in TubeSage.")
+            return
+        required = sum(Path(path).stat().st_size for path in unique_files
+                       if Path(path).is_file())
+        required_gb = required / (1024 ** 3)
+        answer = QMessageBox.question(
+            self, "Import downloaded VODs",
+            f"TubeSage will create six-hour episode files in the archive folder and "
+            f"keep the original files. This needs about {required_gb:.1f} GB of extra "
+            "space while splitting. You can delete each original from its VOD row "
+            "afterward. Continue?",
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.Yes)
+        if answer != QMessageBox.Yes:
+            return
+        self._save_archive_settings()
+        archive = self._archive_settings()
+        self._archive_imported_count = 0
+        self._archive_import_failed_count = 0
+        self.archive_import_button.setEnabled(False)
+        self.archive_status.setText(f"Importing {len(unique_files)} local VOD file(s)…")
+        self.archive_import_worker = LocalVodImportWorker(
+            unique_files, archive.get("output_dir", ""),
+            float(archive.get("max_gb", 500)), self)
+        self.archive_import_worker.progress.connect(self.archive_status.setText)
+        self.archive_import_worker.imported.connect(self._archive_local_vod_imported)
+        self.archive_import_worker.failed.connect(self._archive_local_vod_import_failed)
+        self.archive_import_worker.finished.connect(self._archive_local_import_finished)
+        self.archive_import_worker.start()
+
+    def _archive_local_vod_imported(self, vod: dict):
+        archive = self._archive_settings()
+        archive.setdefault("vods", []).append(vod)
+        archive["vods"].sort(
+            key=lambda item: (str(item.get("date", "")), str(item.get("id", ""))))
+        SETTINGS["twitch_archive"] = archive
+        save_settings(SETTINGS)
+        self._archive_imported_count += 1
+        self._refresh_archive_table()
+
+    def _archive_local_vod_import_failed(self, source: str, error: str):
+        self._archive_import_failed_count += 1
+        self.archive_status.setText(f"Could not import {Path(source).name}: {error}")
+
+    def _archive_local_import_finished(self):
+        if self.archive_import_button:
+            self.archive_import_button.setEnabled(True)
+        self.archive_status.setText(
+            f"Local import finished: {self._archive_imported_count} imported, "
+            f"{self._archive_import_failed_count} failed. Originals are retained "
+            "until you delete them from their VOD rows.")
+        self._refresh_archive_table()
 
     def _archive_search(self):
         if self.archive_search and self.archive_search.isRunning():
@@ -1868,19 +1973,28 @@ class MainWindow(QMainWindow):
             if status in ("downloading", "paused") and isinstance(current_segment, int):
                 prefix = "Downloading" if status == "downloading" else "Paused at"
                 status_label = f"{prefix} E{current_segment + 1}/{count}"
-            title_label = f"{vod.get('title', '')} · VOD ID {vod_id}"
+            local_import = vod.get("source") == "local"
+            title_label = (f"{vod.get('title', '')} · Imported ID {vod_id}"
+                           if local_import else f"{vod.get('title', '')} · VOD ID {vod_id}")
             if stream_id:
                 title_label += f" · Stream ID {stream_id}"
             parent = QTreeWidgetItem([title_label, str(vod.get("date", "")),
                                       status_label, f"{len(done)}/{count} segments downloaded",
                                       details or "Segments"])
             parent.setData(0, Qt.UserRole, vod_id)
-            parent.setFlags(parent.flags() | Qt.ItemIsUserCheckable)
+            if not local_import:
+                parent.setFlags(parent.flags() | Qt.ItemIsUserCheckable)
             default_selected = status in ("queued", "paused", "found")
-            parent.setCheckState(0, Qt.Checked if vod.get("selected", default_selected)
-                                 else Qt.Unchecked)
-            parent.setToolTip(0, f"{vod.get('url', '')}\nVOD ID {vod_id} · "
-                                 f"Stream ID {stream_id or 'not resolved'}")
+            if not local_import:
+                parent.setCheckState(0, Qt.Checked if vod.get("selected", default_selected)
+                                     else Qt.Unchecked)
+            parent_tooltip = (
+                f"Imported file: {vod.get('source_path') or 'original deleted'}\n"
+                f"Import ID {vod_id}"
+                if local_import else
+                f"{vod.get('url', '')}\nVOD ID {vod_id} · "
+                f"Stream ID {stream_id or 'not resolved'}")
+            parent.setToolTip(0, parent_tooltip)
             vod_downloaded, vod_duration = self._archive_vod_downloaded_seconds(vod)
             self._set_archive_item_progress(
                 parent, vod_downloaded / vod_duration, vod_downloaded, vod_duration)
@@ -1888,6 +2002,17 @@ class MainWindow(QMainWindow):
                 details = f"{details} · Stream ID {stream_id}" if details else f"Stream ID {stream_id}"
                 parent.setText(4, details)
             self.archive_table.addTopLevelItem(parent)
+            if local_import:
+                delete_original = QPushButton(
+                    "Original deleted" if vod.get("source_deleted") else "Delete original")
+                delete_original.setEnabled(
+                    bool(vod.get("source_path")) and not vod.get("source_deleted"))
+                delete_original.clicked.connect(
+                    lambda _checked=False, vid=vod_id:
+                    self._archive_delete_original(vid))
+                delete_original.setToolTip(
+                    "Delete only the imported source file; split episode files stay in TubeSage.")
+                self.archive_table.setItemWidget(parent, 4, delete_original)
             folder = twitch_archive.vod_folder(self._archive_settings().get("output_dir", ""), vod)
             uploaded = {int(i) for i in vod.get("segments_uploaded", [])}
             for segment in range(count):
@@ -1911,7 +2036,9 @@ class MainWindow(QMainWindow):
                 child = QTreeWidgetItem([label, "", "", "", ""])
                 child.setData(0, Qt.UserRole, vod_id)
                 child.setData(0, Qt.UserRole + 1, segment)
-                child.setToolTip(0, f"VOD ID {vod_id} · Episode {segment + 1}")
+                child.setToolTip(
+                    0, f"{'Import' if local_import else 'VOD'} ID {vod_id} · "
+                       f"Episode {segment + 1}")
                 child.setFlags(child.flags() & ~Qt.ItemIsSelectable)
                 parent.addChild(child)
                 segment_seconds, segment_duration, _ = (
@@ -1941,6 +2068,10 @@ class MainWindow(QMainWindow):
                 next_button.setToolTip(
                     "One-time override: download this segment next. Normal selection and resume use date order.")
                 next_button.setEnabled(segment not in done and segment not in uploaded)
+                if local_import:
+                    next_button.setEnabled(False)
+                    next_button.setToolTip(
+                        "This episode came from a local import and cannot be downloaded from Twitch.")
                 next_button.clicked.connect(
                     lambda _checked=False, vid=vod_id, seg=segment:
                     self._archive_queue_segment(vid, seg))
@@ -2051,9 +2182,15 @@ class MainWindow(QMainWindow):
         if all(i in done for i in range(count)):
             vod["status"] = "downloaded"
             vod["selected"] = False
+            vod["error"] = ""
         elif vod.get("status") in ("downloaded", "done"):
-            vod["status"] = "queued"
-            vod["selected"] = True
+            if vod.get("source") == "local":
+                vod["status"] = "paused"
+                vod["selected"] = False
+                vod["error"] = "An episode is marked incomplete. Re-import the original file to create it again."
+            else:
+                vod["status"] = "queued"
+                vod["selected"] = True
         SETTINGS["twitch_archive"] = a
         save_settings(SETTINGS)
         self._refresh_archive_table()
@@ -2124,8 +2261,13 @@ class MainWindow(QMainWindow):
             done.discard(segment)
             vod["segments_done"] = sorted(done)
         if vod.get("status") in ("downloaded", "done") and segment not in uploaded:
-            vod["status"] = "queued"
-            vod["selected"] = True
+            if vod.get("source") == "local":
+                vod["status"] = "paused"
+                vod["selected"] = False
+                vod["error"] = "An episode was deleted. Re-import the original file to create it again."
+            else:
+                vod["status"] = "queued"
+                vod["selected"] = True
         for key in ("active_segment",):
             priority = a.get(key)
             if (isinstance(priority, dict) and str(priority.get("vod_id")) == str(vod_id)
@@ -2138,7 +2280,8 @@ class MainWindow(QMainWindow):
     def _archive_set_selection(self, selected: bool):
         a = self._archive_settings()
         for vod in a.get("vods", []):
-            if vod.get("status") not in ("downloaded", "done", "live"):
+            if (vod.get("source") != "local"
+                    and vod.get("status") not in ("downloaded", "done", "live")):
                 vod["selected"] = selected
         SETTINGS["twitch_archive"] = a
         save_settings(SETTINGS)
@@ -2163,8 +2306,50 @@ class MainWindow(QMainWindow):
 
     def _archive_open_twitch(self, *_args):
         vod = self._selected_archive_vod()
-        if vod and vod.get("url"):
+        if not vod:
+            return
+        if vod.get("source") == "local":
+            source = Path(vod.get("source_path", ""))
+            if source.is_file():
+                os.startfile(str(source))
+            else:
+                QMessageBox.information(
+                    self, "TubeSage", "The original file was deleted or moved. Open the VOD folder to view its episodes.")
+        elif vod.get("url"):
             webbrowser.open(vod["url"])
+
+    def _archive_delete_original(self, vod_id: str):
+        _archive, vod = self._archive_find_vod(vod_id)
+        if not vod or vod.get("source") != "local":
+            return
+        source = Path(vod.get("source_path", ""))
+        if not source.is_file():
+            vod["source_path"] = ""
+            vod["source_deleted"] = True
+            SETTINGS["twitch_archive"] = _archive
+            save_settings(SETTINGS)
+            self._refresh_archive_table()
+            QMessageBox.information(self, "TubeSage", "The original file is already unavailable.")
+            return
+        answer = QMessageBox.question(
+            self, "Delete original VOD?",
+            f"Permanently delete this original file? The split episodes in TubeSage "
+            f"will be kept.\n\n{source}",
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+        if answer != QMessageBox.Yes:
+            return
+        try:
+            source.unlink()
+        except OSError as exc:
+            QMessageBox.warning(self, "TubeSage", f"Could not delete the original file: {exc}")
+            return
+        vod["source_path"] = ""
+        vod["source_deleted"] = True
+        SETTINGS["twitch_archive"] = _archive
+        save_settings(SETTINGS)
+        self._refresh_archive_table()
+        self.archive_status.setText(
+            f"Deleted the original file; {vod.get('title', 'The VOD')} episode files remain.")
 
     def _archive_open_folder(self):
         vod = self._selected_archive_vod()
@@ -2176,7 +2361,7 @@ class MainWindow(QMainWindow):
 
     def _archive_retry_failed(self):
         for vod in self._archive_settings().get("vods", []):
-            if vod.get("status") == "error":
+            if vod.get("status") == "error" and vod.get("source") != "local":
                 vod["status"] = "queued"
                 vod["selected"] = True
                 vod["error"] = ""
@@ -2222,6 +2407,8 @@ class MainWindow(QMainWindow):
         pending = []
         changed = a.pop("next_segment", None) is not None
         for vod in archive_vods:
+            if vod.get("source") == "local":
+                continue
             if not vod.get("selected", vod.get("status") in ("queued", "paused")):
                 continue
             if vod.get("status") == "live":
@@ -2387,6 +2574,12 @@ class MainWindow(QMainWindow):
         self._refresh_archive_table()
 
     def closeEvent(self, event):
+        if self.archive_import_worker and self.archive_import_worker.isRunning():
+            QMessageBox.information(
+                self, "Import in progress",
+                "Let the local VOD import finish before closing TubeSage. The original file is safe to keep using.")
+            event.ignore()
+            return
         if self.archive_worker and self.archive_worker.isRunning():
             self.archive_worker.cancel()
             self.archive_worker.wait(5000)

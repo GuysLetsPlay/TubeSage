@@ -5,9 +5,11 @@ import json
 import os
 import queue
 import re
+import shutil
 import subprocess
 import threading
 import time
+import uuid
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from subprocess import TimeoutExpired
 from datetime import date, datetime, time as clock_time
@@ -40,7 +42,8 @@ def segment_title_stem(vod: dict, segment: int) -> str:
     """Build a YouTube-ready filename title, preserving both ID markers."""
     prefix = f"E{segment + 1} - "
     numeric_vod_id = str(vod.get("id", "")).removeprefix("v")
-    suffix = f" VOD ID {numeric_vod_id}"
+    id_label = "Import ID" if vod.get("source") == "local" else "VOD ID"
+    suffix = f" {id_label} {clean_filename_component(numeric_vod_id)}"
     if vod.get("stream_id"):
         suffix += f" Stream ID {clean_filename_component(str(vod['stream_id']))}"
     title = clean_filename_component(str(vod.get("title", "VOD")))
@@ -68,7 +71,9 @@ def segment_files(folder: Path, vod: dict, segment: int) -> list[Path]:
     vod_id = str(vod.get("id", ""))
     prefixes = (f"E{segment + 1} - ", f"Episode {segment + 1} - ")
     numeric_id = vod_id.removeprefix("v")
-    markers = (f"[{vod_id}]", f"[VOD ID {numeric_id}]", f"VOD ID {numeric_id}")
+    id_label = "Import ID" if vod.get("source") == "local" else "VOD ID"
+    markers = (f"[{vod_id}]", f"[{id_label} {numeric_id}]",
+               f"{id_label} {numeric_id}")
     try:
         return [path for path in folder.iterdir()
                 if path.is_file() and path.name.startswith(prefixes)
@@ -270,6 +275,109 @@ class VodSearchWorker(QThread):
                 output[-1]["status"] = "live"
         output.sort(key=lambda item: (item["date"], item["id"]))
         self.found.emit(output)
+
+
+class LocalVodImportWorker(QThread):
+    imported = Signal(object)
+    failed = Signal(str, str)
+    progress = Signal(str)
+
+    def __init__(self, files: list[str], output_root: str, max_gb: float, parent=None):
+        super().__init__(parent)
+        self.files = [Path(value) for value in files]
+        self.output_root = Path(output_root)
+        self.max_bytes = max(0, int(max_gb * 1024**3))
+
+    def _probe_duration(self, source: Path) -> int:
+        ffprobe = mgr.ffmpeg_bin().with_name("ffprobe.exe")
+        if not ffprobe.is_file():
+            raise RuntimeError("ffprobe.exe is missing. Reinstall ffmpeg in Settings.")
+        result = subprocess.run(
+            [str(ffprobe), "-v", "error", "-show_entries", "format=duration",
+             "-of", "default=noprint_wrappers=1:nokey=1", str(source)],
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            timeout=60, creationflags=subprocess.CREATE_NO_WINDOW)
+        if result.returncode:
+            raise RuntimeError(result.stderr.strip()[-1500:]
+                               or "ffprobe could not read this video file.")
+        try:
+            duration = int(math.ceil(float(result.stdout.strip())))
+        except (TypeError, ValueError) as exc:
+            raise RuntimeError("The video file has no readable duration.") from exc
+        if duration <= 0:
+            raise RuntimeError("The video file has no readable duration.")
+        return duration
+
+    def _import_file(self, source: Path) -> dict:
+        if not source.is_file():
+            raise RuntimeError("The selected file no longer exists.")
+        self.output_root.mkdir(parents=True, exist_ok=True)
+        source_size = source.stat().st_size
+        current_size = directory_size(self.output_root)
+        if self.max_bytes and current_size + source_size > self.max_bytes:
+            raise RuntimeError(
+                "The archive storage allowance needs room for approximately "
+                "one more copy of this file while it is split. Increase the "
+                "allowance or free archive space, then import again.")
+        if shutil.disk_usage(self.output_root).free < source_size:
+            raise RuntimeError("There is not enough free disk space for the split episodes.")
+
+        duration = self._probe_duration(source)
+        identifier = f"local-{uuid.uuid4().hex[:12]}"
+        title = safe_name(source.stem)
+        vod = {
+            "id": identifier,
+            "title": title,
+            "streamer": "Local import",
+            "date": datetime.fromtimestamp(source.stat().st_mtime).date().isoformat(),
+            "duration": duration,
+            "url": "",
+            "stream_id": "",
+            "status": "downloaded",
+            "selected": False,
+            "segments_done": [],
+            "segments_uploaded": [],
+            "source": "local",
+            "source_path": str(source.resolve()),
+            "source_deleted": False,
+        }
+        folder = vod_folder(str(self.output_root), vod)
+        folder.mkdir(parents=True, exist_ok=False)
+        count = max(1, math.ceil(duration / SEGMENT_SECONDS))
+        try:
+            for segment in range(count):
+                start = segment * SEGMENT_SECONDS
+                segment_duration = min(SEGMENT_SECONDS, duration - start)
+                target = folder / f"{segment_title_stem(vod, segment)}.mp4"
+                staging = folder / f".importing-episode-{segment + 1:03d}.mp4"
+                self.progress.emit(
+                    f"Splitting {source.name}: Episode {segment + 1} of {count}")
+                result = subprocess.run(
+                    [str(mgr.ffmpeg_bin()), "-y", "-hide_banner", "-ss",
+                     format_timestamp(start), "-i", str(source), "-t",
+                     str(segment_duration), "-map", "0:v?", "-map", "0:a?",
+                     "-c", "copy", "-avoid_negative_ts", "make_zero",
+                     "-movflags", "+faststart", str(staging)],
+                    capture_output=True, text=True, encoding="utf-8", errors="replace",
+                    timeout=3 * 60 * 60,
+                    creationflags=subprocess.CREATE_NO_WINDOW)
+                if result.returncode or not staging.is_file() or not staging.stat().st_size:
+                    detail = result.stderr.strip()[-1500:]
+                    raise RuntimeError(detail or f"Could not create Episode {segment + 1}.")
+                staging.replace(target)
+                vod["segments_done"].append(segment)
+        except Exception:
+            shutil.rmtree(folder, ignore_errors=True)
+            raise
+        return vod
+
+    def run(self):
+        for source in self.files:
+            self.progress.emit(f"Preparing local VOD: {source.name}")
+            try:
+                self.imported.emit(self._import_file(source))
+            except Exception as exc:
+                self.failed.emit(str(source), str(exc))
 
 
 def schedule_open(start: str, end: str, now: datetime | None = None) -> bool:
