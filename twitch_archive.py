@@ -489,6 +489,10 @@ class _RateLimitedConnectProxy:
             self._burst = max(1, min(self._rate // 10, 256 * 1024))
             self._tokens = min(self._tokens, float(self._burst))
 
+    def _burst_size(self) -> int:
+        with self._rate_lock:
+            return self._burst
+
     def _take_tokens(self, amount: int):
         remaining = amount
         while remaining > 0 and not self._stopping.is_set():
@@ -551,8 +555,14 @@ class _RateLimitedConnectProxy:
                         if not data:
                             break
                         if limited:
-                            self._take_tokens(len(data))
-                        target.sendall(data)
+                            offset = 0
+                            while offset < len(data) and not self._stopping.is_set():
+                                size = min(len(data) - offset, self._burst_size())
+                                self._take_tokens(size)
+                                target.sendall(data[offset:offset + size])
+                                offset += size
+                        else:
+                            target.sendall(data)
                 except OSError:
                     pass
                 finally:
