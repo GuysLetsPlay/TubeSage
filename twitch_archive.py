@@ -97,10 +97,43 @@ def completed_checkpoints(folder: Path, segment: int) -> int:
 
 
 def segment_checkpoint_count(vod: dict, segment: int) -> int:
-    duration = int(vod.get("duration") or SEGMENT_SECONDS)
-    start = segment * SEGMENT_SECONDS
-    finish = min(duration, start + SEGMENT_SECONDS)
+    spans = segment_spans(vod)
+    if segment < 0 or segment >= len(spans):
+        return 1
+    start, finish = spans[segment]
     return max(1, math.ceil((finish - start) / CHECKPOINT_SECONDS))
+
+
+def segment_spans(vod: dict) -> list[tuple[int, int]]:
+    """Return the persisted episode boundaries, defaulting to six-hour spans."""
+    duration = max(1, int(vod.get("duration") or SEGMENT_SECONDS))
+    lengths = vod.get("segment_lengths")
+    if isinstance(lengths, list) and lengths:
+        result = []
+        start = 0
+        for raw_length in lengths:
+            try:
+                length = int(raw_length)
+            except (TypeError, ValueError):
+                break
+            if length <= 0 or start >= duration:
+                break
+            finish = min(duration, start + length)
+            result.append((start, finish))
+            start = finish
+        if start < duration:
+            while start < duration:
+                finish = min(duration, start + SEGMENT_SECONDS)
+                result.append((start, finish))
+                start = finish
+        if result:
+            return result
+    return [(start, min(duration, start + SEGMENT_SECONDS))
+            for start in range(0, duration, SEGMENT_SECONDS)] or [(0, duration)]
+
+
+def set_segment_spans(vod: dict, spans: list[tuple[int, int]]) -> None:
+    vod["segment_lengths"] = [max(1, finish - start) for start, finish in spans]
 
 
 def normalize_segment_names(folder: Path, vod: dict) -> None:
@@ -109,8 +142,7 @@ def normalize_segment_names(folder: Path, vod: dict) -> None:
     Partial files are renamed as well, using the same basename yt-dlp will use
     on resume. Callers must ensure yt-dlp is not currently writing this VOD.
     """
-    for segment in range(max(1, (int(vod.get("duration") or SEGMENT_SECONDS)
-                              + SEGMENT_SECONDS - 1) // SEGMENT_SECONDS)):
+    for segment in range(len(segment_spans(vod))):
         for path in segment_files(folder, vod, segment):
             suffix = ""
             base = path.name
@@ -574,9 +606,11 @@ class ArchiveDownloadWorker(QThread):
     checkpoint_started = Signal(str, int, int)
     checkpoint_progress = Signal(str, int, int, float)
     stopped = Signal()
+    segment_rebased = Signal(str, object)  # VOD id, updated segment plan and status
 
     def __init__(self, vods: list[dict], output_root: str, start_time: str,
-                 end_time: str, max_gb: float, speed_limit_kbs: int = 0, parent=None):
+                 end_time: str, max_gb: float, speed_limit_kbs: int = 0,
+                 window_finish: str = "finish_segment", parent=None):
         super().__init__(parent)
         self.vods = vods
         self.output_root = Path(output_root)
@@ -584,6 +618,7 @@ class ArchiveDownloadWorker(QThread):
         self.end_time = end_time
         self.max_bytes = max(0, int(max_gb * 1024**3))
         self.speed_limit_kbs = max(0, int(speed_limit_kbs))
+        self.window_finish = window_finish
         self._next_download_speed_limit_kbs: int | None = None
         self._cancel = False
         self._pause_requested = False
@@ -606,6 +641,10 @@ class ArchiveDownloadWorker(QThread):
         self._window_closed = threading.Event()
         self._storage_full = threading.Event()
         self._segment_failed = threading.Event()
+        self._segment_active = threading.Event()
+        self._finish_requested = threading.Event()
+        self._current_vod: dict | None = None
+        self._current_segment = -1
 
     def set_speed_limit_for_next_download(self, speed_limit_kbs: int) -> None:
         """Stage a new limit for the next six-hour archive segment."""
@@ -635,6 +674,27 @@ class ArchiveDownloadWorker(QThread):
     def pause(self):
         self._pause_requested = True
         self._stop_processes()
+
+    def finish_current_episode(self) -> bool:
+        """Stop current checkpoint jobs and finalize their contiguous completed prefix."""
+        if not self._segment_active.is_set() or self._cancel or self._pause_requested:
+            return False
+        if self._current_vod:
+            folder = vod_folder(str(self.output_root), self._current_vod)
+            uploaded = {int(i) for i in self._current_vod.get("segments_uploaded", [])}
+            future_final = [index for index in range(
+                self._current_segment + 1, len(segment_spans(self._current_vod)))
+                if index in uploaded or any(
+                    path.is_file() and not path.name.endswith((".part", ".ytdl"))
+                    for path in segment_files(folder, self._current_vod, index))]
+            if future_final:
+                self.progress.emit(
+                    "Cannot insert an episode because later episodes are already finalized or uploaded: "
+                    + ", ".join(f"E{i + 1}" for i in future_final))
+                return False
+        self._finish_requested.set()
+        self._stop_processes()
+        return True
 
     def _stop_processes(self) -> None:
         with self._process_lock:
@@ -784,6 +844,10 @@ class ArchiveDownloadWorker(QThread):
                 time.sleep(3)
         return not self._cancel and not self._pause_requested
 
+    def _window_should_stop_active_work(self) -> bool:
+        return (not schedule_open(self.start_time, self.end_time)
+                and self.window_finish != "finish_segment")
+
     def _run_process(self, args: list[str], cwd: Path | None = None,
                      tracked_file: Path | None = None,
                      checkpoint_context: tuple[str, int, int, int] | None = None,
@@ -829,7 +893,8 @@ class ArchiveDownloadWorker(QThread):
 
             reader = threading.Thread(target=read_output, daemon=True)
             reader.start()
-            if (self._cancel or self._pause_requested or self._segment_failed.is_set()
+            if (self._cancel or self._pause_requested or self._finish_requested.is_set()
+                    or self._segment_failed.is_set()
                     or self._window_closed.is_set() or self._storage_full.is_set()):
                 stop_process_tree(process)
             last_size_check = time.monotonic()
@@ -846,7 +911,7 @@ class ArchiveDownloadWorker(QThread):
                     break
                 if now - last_size_check >= 30:
                     last_size_check = now
-                if not schedule_open(self.start_time, self.end_time):
+                if self._window_should_stop_active_work():
                     self._window_closed.set()
                     self._stop_processes()
                     window_closed = True
@@ -935,11 +1000,12 @@ class ArchiveDownloadWorker(QThread):
     def _download_checkpoint(self, exe: Path, vod: dict, segment: int,
                              checkpoint: int, start: int, finish: int,
                              workspace: Path, speed_limit_kbs: int = 0):
-        if (self._cancel or self._pause_requested or self._window_closed.is_set()
+        if (self._cancel or self._pause_requested or self._finish_requested.is_set()
+                or self._window_closed.is_set()
                 or self._storage_full.is_set()
                 or self._segment_failed.is_set()):
             return 1, "", self._window_closed.is_set()
-        if not schedule_open(self.start_time, self.end_time):
+        if self._window_should_stop_active_work():
             self._window_closed.set()
             self._stop_processes()
             return 1, "", True
@@ -1112,6 +1178,92 @@ class ArchiveDownloadWorker(QThread):
                 partial.unlink(missing_ok=True)
         return "", False
 
+    def _rebase_after_early_finish(self, vod: dict, folder: Path,
+                                   old_spans: list[tuple[int, int]], segment: int,
+                                   cutoff: int, prefix_count: int) -> str:
+        """Insert the short episode and shift only resumable checkpoint media."""
+        uploaded = {int(i) for i in vod.get("segments_uploaded", [])}
+        done = {int(i) for i in vod.get("segments_done", [])}
+        future_final = [index for index in range(segment + 1, len(old_spans))
+                        if index in uploaded or any(
+                            path.is_file() and not path.name.endswith((".part", ".ytdl"))
+                            for path in segment_files(folder, vod, index))]
+        if future_final:
+            return ("Cannot insert an episode while later episodes are already finalized or uploaded: "
+                    + ", ".join(f"E{i + 1}" for i in future_final))
+
+        duration = int(vod.get("duration") or cutoff)
+        spans = list(old_spans[:segment]) + [(old_spans[segment][0], cutoff)]
+        cursor = cutoff
+        while cursor < duration:
+            end = min(duration, cursor + SEGMENT_SECONDS)
+            spans.append((cursor, end))
+            cursor = end
+
+        # Preserve completed checkpoint files from the old current/later spans by
+        # mapping their source timestamps into the new episode/checkpoint indexes.
+        saved: list[tuple[int, Path]] = []
+        for old_index in range(segment, len(old_spans)):
+            old_start, _ = old_spans[old_index]
+            workspace = checkpoint_workspace(folder, old_index)
+            for path in workspace.glob("checkpoint-*.mp4"):
+                match = re.fullmatch(r"checkpoint-(\d+)\.mp4", path.name)
+                if not match or not path.is_file() or not path.stat().st_size:
+                    continue
+                absolute = old_start + int(match.group(1)) * CHECKPOINT_SECONDS
+                if absolute >= cutoff:
+                    saved.append((absolute, path))
+        temporary = checkpoint_workspace(folder, segment).parent / "rebase-staging"
+        shutil.rmtree(temporary, ignore_errors=True)
+        temporary.mkdir(parents=True, exist_ok=True)
+        staged: list[tuple[int, Path, Path]] = []
+        for number, (absolute, path) in enumerate(saved):
+            target = temporary / f"checkpoint-{number:06d}.mp4"
+            try:
+                path.replace(target)
+                staged.append((absolute, target, path))
+            except OSError as exc:
+                for _, staged_path, original_path in staged:
+                    original_path.parent.mkdir(parents=True, exist_ok=True)
+                    try:
+                        staged_path.replace(original_path)
+                    except OSError:
+                        pass
+                shutil.rmtree(temporary, ignore_errors=True)
+                return f"Could not safely rebase checkpoint files: {exc}"
+        saved = [(absolute, path) for absolute, path, _ in staged]
+        for old_index in range(segment, len(old_spans)):
+            shutil.rmtree(checkpoint_workspace(folder, old_index), ignore_errors=True)
+        for absolute, path in saved:
+            if not path.exists():
+                continue
+            new_index = next((i for i, (start, end) in enumerate(spans)
+                              if start <= absolute < end), None)
+            if new_index is None:
+                path.unlink(missing_ok=True)
+                continue
+            start, _ = spans[new_index]
+            checkpoint = (absolute - start) // CHECKPOINT_SECONDS
+            target_dir = checkpoint_workspace(folder, new_index)
+            target_dir.mkdir(parents=True, exist_ok=True)
+            target = target_dir / f"checkpoint-{checkpoint:03d}.mp4"
+            if target.exists():
+                path.unlink(missing_ok=True)
+            else:
+                path.replace(target)
+
+        # Remove now-stale episode names beyond the inserted short episode.
+        for old_index in range(segment + 1, len(old_spans)):
+            for path in segment_files(folder, vod, old_index):
+                if path.is_file() and path.name.endswith((".part", ".ytdl")):
+                    path.unlink(missing_ok=True)
+        vod["segments_done"] = sorted(i for i in done if i < segment)
+        vod["segments_uploaded"] = sorted(i for i in uploaded if i < segment)
+        set_segment_spans(vod, spans)
+        vod["current_segment"] = segment + 1
+        shutil.rmtree(temporary, ignore_errors=True)
+        return ""
+
     def run(self):
         exe = mgr.ytdlp_path()
         if not exe.exists():
@@ -1134,13 +1286,16 @@ class ArchiveDownloadWorker(QThread):
             folder = vod_folder(str(self.output_root), vod)
             folder.mkdir(parents=True, exist_ok=True)
             duration = int(vod.get("duration") or SEGMENT_SECONDS)
-            count = max(1, (duration + SEGMENT_SECONDS - 1) // SEGMENT_SECONDS)
+            spans = segment_spans(vod)
+            count = len(spans)
             has_segment_work = any(
                 segment_files(folder, vod, segment)
                 or any(path.is_file() and path.stat().st_size
                        for path in checkpoint_workspace(folder, segment).glob("checkpoint-*.mp4"))
                 for segment in range(count))
-            whole_vod_mode = duration <= WHOLE_VOD_MAX_SECONDS and not has_segment_work
+            whole_vod_mode = (duration <= WHOLE_VOD_MAX_SECONDS and not has_segment_work
+                              and not vod.get("segment_lengths")
+                              and self.window_finish != "finish_segment")
             failed = ""
             window_closed = False
             if whole_vod_mode:
@@ -1169,8 +1324,7 @@ class ArchiveDownloadWorker(QThread):
                 if self.max_bytes and directory_size(self.output_root) >= self.max_bytes:
                     failed = "Storage allowance reached"
                     break
-                start = segment * SEGMENT_SECONDS
-                finish = min(duration, start + SEGMENT_SECONDS)
+                start, finish = spans[segment]
                 final_output = folder / f"{segment_title_stem(vod, segment)}.mp4"
                 if final_output.is_file() and final_output.stat().st_size > 0:
                     if segment not in vod.setdefault("segments_done", []):
@@ -1185,9 +1339,12 @@ class ArchiveDownloadWorker(QThread):
                           for index in range(checkpoint_count)]
                 self.progress.emit(f"{vod['title']} - segment {segment + 1}/{count}")
                 self.segment_started.emit(str(vod["id"]), segment, count)
+                self._current_vod = vod
+                self._current_segment = segment
                 window_closed = False
                 segment_assembled = False
                 self._segment_failed.clear()
+                self._segment_active.set()
                 jobs = []
                 for checkpoint, chunk_path in enumerate(chunks):
                     if not chunk_path.is_file() or not chunk_path.stat().st_size:
@@ -1221,7 +1378,7 @@ class ArchiveDownloadWorker(QThread):
                             if checkpoint_error == "Storage allowance reached":
                                 failed = checkpoint_error
                             elif code and not (self._cancel or self._pause_requested
-                                               or window_closed):
+                                               or window_closed or self._finish_requested.is_set()):
                                 failed = checkpoint_error or (
                                     f"yt-dlp stopped at E{segment + 1} checkpoint "
                                     f"{checkpoint + 1} (exit {code})")
@@ -1233,19 +1390,50 @@ class ArchiveDownloadWorker(QThread):
                                 failed = "Storage allowance reached"
                                 self._segment_failed.set()
                                 self._stop_processes()
-                            if self._cancel or self._pause_requested or window_closed:
+                            if (self._cancel or self._pause_requested or window_closed
+                                    or self._finish_requested.is_set()):
                                 self._stop_processes()
                 if (self._storage_full.is_set()
                         and not failed):
                     failed = "Storage allowance reached"
+                finishing_short = self._finish_requested.is_set()
+                assembled_chunks = chunks
+                if finishing_short:
+                    contiguous = 0
+                    for path in chunks:
+                        if not path.is_file() or not path.stat().st_size:
+                            break
+                        contiguous += 1
+                    assembled_chunks = chunks[:contiguous]
+                    if not assembled_chunks:
+                        failed = "No complete 15-minute checkpoint was available to finish this episode."
                 if (not failed and not self._cancel and not self._pause_requested
-                        and not window_closed
-                        and all(path.is_file() and path.stat().st_size > 0 for path in chunks)):
+                        and (finishing_short or not window_closed)
+                        and all(path.is_file() and path.stat().st_size > 0
+                                for path in assembled_chunks)):
                     assembled, assemble_error, window_closed = self._assemble_segment(
-                        vod, segment, chunks, folder, workspace)
+                        vod, segment, assembled_chunks, folder, workspace)
                     segment_assembled = assembled
                     if not assembled and assemble_error:
                         failed = assemble_error
+                self._segment_active.clear()
+                if finishing_short and segment_assembled:
+                    cutoff = start + min(finish - start,
+                                         len(assembled_chunks) * CHECKPOINT_SECONDS)
+                    failed = self._rebase_after_early_finish(
+                        vod, folder, spans, segment, cutoff, len(assembled_chunks))
+                    self._finish_requested.clear()
+                    if not failed:
+                        self.segment_rebased.emit(str(vod["id"]), {
+                            "segment_lengths": list(vod["segment_lengths"]),
+                            "segments_done": list(vod["segments_done"]) + [segment],
+                            "segments_uploaded": list(vod.get("segments_uploaded", [])),
+                            "current_segment": segment + 1,
+                            "cutoff": cutoff,
+                        })
+                        vod.setdefault("segments_done", []).append(segment)
+                        self.segment_done.emit(str(vod["id"]), segment)
+                        break
                 if self._cancel or self._pause_requested:
                     break
                 if window_closed or not schedule_open(self.start_time, self.end_time):
@@ -1273,12 +1461,14 @@ class ArchiveDownloadWorker(QThread):
                 state = "storage-full" if failed == "Storage allowance reached" else "error"
                 self.changed.emit(vod["id"], state, failed)
                 break
-            elif len(set(vod.get("segments_done", []))) >= count:
-                if all(index in vod.get("segments_uploaded", []) for index in range(count)):
+            elif len(set(vod.get("segments_done", []))) >= len(segment_spans(vod)):
+                if all(index in vod.get("segments_uploaded", [])
+                       for index in range(len(segment_spans(vod)))):
                     self.changed.emit(vod["id"], "done", "All segments uploaded")
                 else:
                     self.changed.emit(vod["id"], "downloaded", "Ready for manual YouTube Studio upload")
             else:
                 self.changed.emit(vod["id"], "paused", "Download window closed; checkpoint will resume")
+        self._segment_active.clear()
         self._close_rate_proxy()
         self.stopped.emit()

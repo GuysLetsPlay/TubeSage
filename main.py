@@ -451,7 +451,9 @@ class MainWindow(QMainWindow):
         self.tabs.addTab(self._build_download_tab(), "⬇ Download")
         self.tabs.addTab(self._build_queue_tab(), "📥 Queue")
         self.tabs.addTab(self._build_history_tab(), "🕘 History")
-        self.tabs.addTab(self._build_settings_tab(), "⚙ Settings")
+        settings_tab = self._build_settings_tab()
+        self.tabs.addTab(self._build_twitch_archive_tab(), "📺 Twitch Archive")
+        self.tabs.addTab(settings_tab, "⚙ Settings")
         self._restore_archive_controls()
         self._refresh_archive_table()
         self.archive_timer.start()
@@ -1113,7 +1115,7 @@ class MainWindow(QMainWindow):
         ul.addWidget(self.update_status, 1)
         lay.addWidget(updates)
 
-        archive = QGroupBox("Twitch VOD archive → YouTube Studio")
+        archive = QGroupBox("Twitch VOD archive")
         al = QVBoxLayout(archive)
         archive_form = QFormLayout()
         self.twitch_client_id = QLineEdit(SETTINGS.get("twitch_client_id", twitch_api.DEFAULT_CLIENT_ID))
@@ -1171,6 +1173,18 @@ class MainWindow(QMainWindow):
         window_row.addWidget(self.archive_end_time)
         archive_form.addRow("Download window:", window_row)
 
+        self.archive_window_finish = QComboBox()
+        self.archive_window_finish.addItem(
+            "Finish the current six-hour episode, then pause", "finish_segment")
+        self.archive_window_finish.addItem(
+            "Pause as soon as the window ends", "pause_now")
+        self.archive_window_finish.setToolTip(
+            "When the scheduled window closes, either keep downloading the active six-hour "
+            "episode until it is complete, or pause immediately and resume it next window. "
+            "Finishing the episode uses resumable 15-minute checkpoints; the whole-VOD "
+            "download mode is used when immediate pause is selected.")
+        archive_form.addRow("At download window end:", self.archive_window_finish)
+
         self.archive_limit = QDoubleSpinBox()
         self.archive_limit.setRange(1, 100000)
         self.archive_limit.setDecimals(0)
@@ -1183,15 +1197,11 @@ class MainWindow(QMainWindow):
         al.addLayout(archive_form)
 
         archive_help = QLabel(
-            "TubeSage lists public Twitch archive VODs. Expand a VOD to see its six-hour segments. "
-            "Import downloaded VOD files to split them into the same episodes; the original is kept "
-            "until you delete it from its row. "
-            "Completed segment files are checked automatically; check Uploaded after YouTube Studio, "
-            "or use that segment's Delete button. Downloads save 15-minute checkpoints inside each six-hour segment, "
-            "fetch up to six checkpoints concurrently, and join them without re-encoding. FFmpeg FPS/media speed is "
-            "processing rate; network receive speed and estimated hours downloaded appear in separate fixed "
-            "status lines. "
-            "Set download speed in Settings. Install ffmpeg in the Download engine section.")
+            "Select Twitch VODs to queue downloads, or import a local video to split it into six-hour episodes. "
+            "Expand a VOD to manage each episode. Finish current episode now creates a short episode "
+            "from completed checkpoints and shifts the remaining episode numbers. Choose how the "
+            "scheduled download window ends in the settings below. Mark Uploaded after YouTube Studio; "
+            "imported originals can be deleted from their row.")
         archive_help.setWordWrap(True)
         al.addWidget(archive_help)
         selection_group = QGroupBox("1. VOD selection and downloads")
@@ -1222,6 +1232,13 @@ class MainWindow(QMainWindow):
         self.archive_resume_button = QPushButton("Resume downloads")
         self.archive_resume_button.clicked.connect(self._archive_resume)
         download_actions.addWidget(self.archive_resume_button)
+        self.archive_finish_button = QPushButton("Finish current episode now")
+        self.archive_finish_button.setToolTip(
+            "Quickly finalize the contiguous, fully downloaded 15-minute checkpoints as a short episode. "
+            "The remaining VOD is then renumbered and split into episodes of up to six hours. "
+            "Later episodes that are already finalized or uploaded prevent this change.")
+        self.archive_finish_button.clicked.connect(self._archive_finish_current_episode)
+        download_actions.addWidget(self.archive_finish_button)
         retry_failed = QPushButton("Retry failed")
         retry_failed.clicked.connect(self._archive_retry_failed)
         download_actions.addWidget(retry_failed)
@@ -1294,6 +1311,8 @@ class MainWindow(QMainWindow):
         folder_buttons.addStretch(1)
         al.addWidget(folder_group)
         lay.addWidget(archive, 1)
+        self.archive_group = archive
+        self.settings_body_layout = lay
 
         doc = QGroupBox("Error Doctor")
         dl = QFormLayout(doc)
@@ -1316,6 +1335,21 @@ class MainWindow(QMainWindow):
         lay.addStretch(1)
         self._refresh_engine_labels()
         return w
+
+    def _build_twitch_archive_tab(self) -> QWidget:
+        """Move the archive panel out of Settings into its own workspace tab."""
+        if getattr(self, "archive_group", None) is None:
+            return QWidget()
+        self.settings_body_layout.removeWidget(self.archive_group)
+        self.archive_group.setParent(None)
+        tab = QWidget()
+        layout = QVBoxLayout(tab)
+        layout.setContentsMargins(8, 8, 8, 8)
+        layout.addWidget(self.archive_group, 1)
+        save_button = QPushButton("Save archive settings")
+        save_button.clicked.connect(self._save_all)
+        layout.addWidget(save_button)
+        return tab
 
     def _refresh_engine_labels(self):
         self.ytdlp_label.setText(f"yt-dlp: {mgr.ytdlp_version()}")
@@ -1420,10 +1454,11 @@ class MainWindow(QMainWindow):
         archive = self._archive_settings()
         folder = folder or twitch_archive.vod_folder(
             archive.get("output_dir", ""), vod)
-        segment_seconds = max(
-            0, min(twitch_archive.SEGMENT_SECONDS,
-                   int(vod.get("duration") or twitch_archive.SEGMENT_SECONDS)
-                   - segment * twitch_archive.SEGMENT_SECONDS))
+        spans = twitch_archive.segment_spans(vod)
+        if segment < 0 or segment >= len(spans):
+            return 0, 0, 1
+        segment_start, segment_finish = spans[segment]
+        segment_seconds = segment_finish - segment_start
         checkpoint_total = max(
             1, (segment_seconds + twitch_archive.CHECKPOINT_SECONDS - 1)
             // twitch_archive.CHECKPOINT_SECONDS)
@@ -1456,8 +1491,7 @@ class MainWindow(QMainWindow):
         folder = twitch_archive.vod_folder(archive.get("output_dir", ""), vod)
         duration = max(1, int(vod.get("duration")
                           or twitch_archive.SEGMENT_SECONDS))
-        count = max(1, (duration + twitch_archive.SEGMENT_SECONDS - 1)
-                    // twitch_archive.SEGMENT_SECONDS)
+        count = len(twitch_archive.segment_spans(vod))
         downloaded = sum(
             self._archive_segment_downloaded_seconds(vod, segment, folder)[0]
             for segment in range(count))
@@ -1687,6 +1721,7 @@ class MainWindow(QMainWindow):
             "end_date": today.toString("yyyy-MM-dd"), "date_mode": "range",
             "output_dir": str(downloader.DEFAULT_OUTPUT / "Twitch Archive"),
             "start_time": "06:00", "end_time": "23:00", "max_gb": 500,
+            "window_finish": "finish_segment",
             "paused": False,
             "auto_refresh": True, "vods": [],
         }
@@ -1715,8 +1750,7 @@ class MainWindow(QMainWindow):
             twitch_archive.normalize_segment_names(folder, vod)
             done = {int(i) for i in vod.get("segments_done", [])}
             uploaded = {int(i) for i in vod.get("segments_uploaded", [])}
-            count = max(1, (int(vod.get("duration") or twitch_archive.SEGMENT_SECONDS)
-                           + twitch_archive.SEGMENT_SECONDS - 1) // twitch_archive.SEGMENT_SECONDS)
+            count = len(twitch_archive.segment_spans(vod))
             if vod.get("status") == "done":
                 done.update(range(count))
                 uploaded.update(range(count))
@@ -1764,6 +1798,9 @@ class MainWindow(QMainWindow):
         self.archive_folder.setText(a.get("output_dir", self._archive_defaults()["output_dir"]))
         self.archive_start_time.setTime(self.archive_start_time.time().fromString(a.get("start_time", "06:00"), "HH:mm"))
         self.archive_end_time.setTime(self.archive_end_time.time().fromString(a.get("end_time", "23:00"), "HH:mm"))
+        mode_index = self.archive_window_finish.findData(
+            a.get("window_finish", "finish_segment"))
+        self.archive_window_finish.setCurrentIndex(max(0, mode_index))
         self.archive_limit.setValue(float(a.get("max_gb", 500)))
         self._set_archive_pause_button(bool(a.get("paused", False)))
         self.archive_auto_refresh.setChecked(bool(a.get("auto_refresh", True)))
@@ -1789,6 +1826,7 @@ class MainWindow(QMainWindow):
             "output_dir": self.archive_folder.text().strip(),
             "start_time": self.archive_start_time.time().toString("HH:mm"),
             "end_time": self.archive_end_time.time().toString("HH:mm"),
+            "window_finish": self.archive_window_finish.currentData(),
             "max_gb": self.archive_limit.value(),
             "paused": self._archive_settings().get("paused", False),
             "auto_refresh": self.archive_auto_refresh.isChecked(),
@@ -1968,8 +2006,7 @@ class MainWindow(QMainWindow):
             vod_id = str(vod.get("id", ""))
             stream_id = str(vod.get("stream_id", ""))
             done = {int(i) for i in vod.get("segments_done", [])}
-            count = max(1, (int(vod.get("duration") or twitch_archive.SEGMENT_SECONDS)
-                           + twitch_archive.SEGMENT_SECONDS - 1) // twitch_archive.SEGMENT_SECONDS)
+            count = len(twitch_archive.segment_spans(vod))
             current_segment = vod.get("current_segment")
             if status in ("downloading", "paused") and isinstance(current_segment, int):
                 prefix = "Downloading" if status == "downloading" else "Paused at"
@@ -2112,8 +2149,7 @@ class MainWindow(QMainWindow):
                            and isinstance(v.get("current_segment"), int)), None)
         if active:
             segment = active["current_segment"]
-            total = max(1, (int(active.get("duration") or twitch_archive.SEGMENT_SECONDS)
-                            + twitch_archive.SEGMENT_SECONDS - 1) // twitch_archive.SEGMENT_SECONDS)
+            total = len(twitch_archive.segment_spans(active))
             verb = "Downloading" if active.get("status") == "downloading" else "Paused at"
             self.archive_current.setText(
                 f"{verb}: {active.get('title', '')} ({active.get('date', '')}) - "
@@ -2195,8 +2231,7 @@ class MainWindow(QMainWindow):
         else:
             done.discard(segment)
         vod["segments_done"] = sorted(done)
-        count = max(1, (int(vod.get("duration") or twitch_archive.SEGMENT_SECONDS)
-                       + twitch_archive.SEGMENT_SECONDS - 1) // twitch_archive.SEGMENT_SECONDS)
+        count = len(twitch_archive.segment_spans(vod))
         if all(i in done for i in range(count)):
             vod["status"] = "downloaded"
             vod["selected"] = False
@@ -2231,8 +2266,7 @@ class MainWindow(QMainWindow):
         else:
             segments.discard(segment)
         vod["segments_uploaded"] = sorted(segments)
-        count = max(1, (int(vod.get("duration") or twitch_archive.SEGMENT_SECONDS)
-                       + twitch_archive.SEGMENT_SECONDS - 1) // twitch_archive.SEGMENT_SECONDS)
+        count = len(twitch_archive.segment_spans(vod))
         if all(i in segments for i in range(count)) and vod.get("status") == "downloaded":
             vod["status"] = "done"
         elif vod.get("status") == "done":
@@ -2503,6 +2537,33 @@ class MainWindow(QMainWindow):
         else:
             self._archive_tick()
 
+    def _archive_finish_current_episode(self):
+        if not self.archive_worker or not self.archive_worker.isRunning():
+            self.archive_status.setText("No active Twitch episode to finish.")
+            return
+        if not self.archive_worker.finish_current_episode():
+            self.archive_status.setText(
+                "Wait until a Twitch episode is actively downloading, then finish it.")
+            return
+        self.archive_finish_button.setEnabled(False)
+        self.archive_status.setText(
+            "Stopping checkpoint downloads and assembling the completed contiguous part…")
+
+    def _archive_segment_rebased(self, vod_id: str, plan: dict):
+        a, vod = self._archive_find_vod(vod_id)
+        if not vod:
+            return
+        vod.update(plan)
+        vod["status"] = "paused"
+        vod["selected"] = True
+        vod["error"] = ""
+        SETTINGS["twitch_archive"] = a
+        save_settings(SETTINGS)
+        self.archive_status.setText(
+            f"Finished a short episode at {twitch_archive.format_timestamp(plan['cutoff'])}; "
+            "later episodes were renumbered and the remaining VOD will be split into six-hour episodes.")
+        self._refresh_archive_table()
+
     def _archive_tick(self):
         if self.archive_worker and self.archive_worker.isRunning():
             return
@@ -2527,9 +2588,7 @@ class MainWindow(QMainWindow):
                 self.archive_status.setText(
                     f"{vod.get('title', 'A selected VOD')} has an error. Retry it before later VODs can start.")
                 break
-            count = max(1, (int(vod.get("duration") or twitch_archive.SEGMENT_SECONDS)
-                           + twitch_archive.SEGMENT_SECONDS - 1)
-                        // twitch_archive.SEGMENT_SECONDS)
+            count = len(twitch_archive.segment_spans(vod))
             complete = {int(i) for i in vod.get("segments_uploaded", [])
                         if 0 <= int(i) < count}
             folder = twitch_archive.vod_folder(a.get("output_dir", ""), vod)
@@ -2566,7 +2625,8 @@ class MainWindow(QMainWindow):
         a = self._archive_settings()
         self.archive_worker = ArchiveDownloadWorker(
             pending, a["output_dir"], a["start_time"], a["end_time"],
-            float(a["max_gb"]), int(SETTINGS.get("download_speed_limit_kbs", 0)), self)
+            float(a["max_gb"]), int(SETTINGS.get("download_speed_limit_kbs", 0)),
+            str(a.get("window_finish", "finish_segment")), self)
         self.archive_worker.progress.connect(self._archive_progress_changed)
         self.archive_worker.download_speed.connect(self._archive_download_speed_changed)
         self.archive_worker.checkpoint_started.connect(
@@ -2576,6 +2636,7 @@ class MainWindow(QMainWindow):
         self.archive_worker.segment_started.connect(self._archive_segment_started)
         self.archive_worker.changed.connect(self._archive_state_changed)
         self.archive_worker.segment_done.connect(self._archive_segment_done)
+        self.archive_worker.segment_rebased.connect(self._archive_segment_rebased)
         self.archive_worker.stopped.connect(self._archive_worker_stopped)
         self.archive_worker.finished.connect(self._archive_worker_finished)
         self.archive_worker.start()
@@ -2609,10 +2670,12 @@ class MainWindow(QMainWindow):
             self._archive_tick()
 
     def _archive_worker_stopped(self):
+        self.archive_finish_button.setEnabled(True)
         if self._archive_settings().get("paused", False):
             self.archive_status.setText("Downloads paused. Choose Resume downloads to continue.")
 
     def _archive_worker_finished(self):
+        self.archive_finish_button.setEnabled(True)
         self._rename_stream_id_segments()
         self._refresh_speed_limit_status()
         if not self.archive_worker or not self.archive_worker.isRunning():
