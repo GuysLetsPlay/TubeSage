@@ -22,6 +22,8 @@ import ytdlp_manager as mgr
 SEGMENT_SECONDS = 6 * 60 * 60
 CHECKPOINT_SECONDS = 15 * 60
 CONCURRENT_CHECKPOINTS = 6
+CONCURRENT_FRAGMENTS = 6
+WHOLE_VOD_MAX_SECONDS = 24 * 60 * 60
 YOUTUBE_TITLE_LIMIT = 100
 
 
@@ -519,7 +521,8 @@ class ArchiveDownloadWorker(QThread):
 
     def _run_process(self, args: list[str], cwd: Path | None = None,
                      tracked_file: Path | None = None,
-                     checkpoint_context: tuple[str, int, int, int] | None = None):
+                     checkpoint_context: tuple[str, int, int, int] | None = None,
+                     whole_vod_context: tuple[str, int] | None = None):
         """Run yt-dlp/ffmpeg and stop promptly at a window boundary."""
         failed = ""
         window_closed = False
@@ -611,6 +614,21 @@ class ArchiveDownloadWorker(QThread):
                         self.checkpoint_progress.emit(
                             checkpoint_context[0], checkpoint_context[1],
                             checkpoint_context[2], elapsed)
+                    if whole_vod_context:
+                        percent = re.search(r"\[download\]\s+([\d.]+)%", clean)
+                        if percent:
+                            downloaded_seconds = min(
+                                whole_vod_context[1],
+                                whole_vod_context[1] * float(percent.group(1)) / 100)
+                            segment = min(
+                                max(0, math.ceil(whole_vod_context[1] / SEGMENT_SECONDS) - 1),
+                                int(downloaded_seconds // SEGMENT_SECONDS))
+                            segment_seconds = min(
+                                SEGMENT_SECONDS,
+                                max(0, downloaded_seconds - segment * SEGMENT_SECONDS))
+                            self.checkpoint_progress.emit(
+                                whole_vod_context[0], segment, 10_000,
+                                segment_seconds)
                     if fps:
                         detail = f"FFmpeg processing: {fps.group(1)} FPS"
                         if ffmpeg_speed:
@@ -738,6 +756,93 @@ class ArchiveDownloadWorker(QThread):
                 except OSError:
                     return
 
+    def _download_whole_vod(self, exe: Path, vod: dict, folder: Path,
+                            duration: int, count: int):
+        """Download a short VOD resumably, then split it into six-hour files."""
+        vod_key = str(vod.get("id", "")).removeprefix("v")
+        prefix = f"whole-vod-{vod_key}"
+        output = folder / f"{prefix}.mp4"
+        if not output.is_file() or not output.stat().st_size:
+            if not self._wait_for_window():
+                return "", False
+            if self._next_download_speed_limit_kbs is not None:
+                self.speed_limit_kbs = self._next_download_speed_limit_kbs
+                self._next_download_speed_limit_kbs = None
+            for segment in range(count):
+                if segment not in vod.get("segments_done", []) and segment not in vod.get("segments_uploaded", []):
+                    self.segment_started.emit(str(vod["id"]), segment, count)
+                    break
+            self.progress.emit(
+                f"{vod['title']} — downloading full VOD with "
+                f"{CONCURRENT_FRAGMENTS} concurrent HLS fragments; yt-dlp resumes saved fragments.")
+            args = [str(exe), "--newline", "--continue", "--no-playlist",
+                    "--concurrent-fragments", str(CONCURRENT_FRAGMENTS),
+                    "--remux-video", "mp4", "-f", "bv*+ba/b",
+                    "-o", str(folder / f"{prefix}.%(ext)s"),
+                    *mgr.ensure_ffmpeg_flag(), *mgr.ensure_js_flag(), vod["url"]]
+            if self.speed_limit_kbs:
+                args[1:1] = ["--limit-rate", str(self.speed_limit_kbs * 1000)]
+            code, failed, window_closed = self._run_process(
+                args, tracked_file=output.with_name(output.name + ".part"),
+                whole_vod_context=(str(vod["id"]), duration))
+            if self._cancel or self._pause_requested or window_closed:
+                return "", window_closed
+            if failed or code:
+                return failed or f"yt-dlp stopped downloading the complete VOD (exit {code})", False
+            if not output.is_file() or not output.stat().st_size:
+                return "Whole-VOD download finished without a usable MP4 file", False
+
+        current_size = directory_size(self.output_root)
+        source_size = output.stat().st_size
+        if self.max_bytes and current_size + source_size > self.max_bytes:
+            return ("Whole-VOD mode needs temporary room for the source and split "
+                    "episodes. Increase the storage allowance to continue."), False
+
+        for segment in range(count):
+            if segment in vod.get("segments_done", []) or segment in vod.get("segments_uploaded", []):
+                continue
+            if not self._wait_for_window():
+                return "", self._window_closed.is_set()
+            if self._next_download_speed_limit_kbs is not None:
+                self.speed_limit_kbs = self._next_download_speed_limit_kbs
+                self._next_download_speed_limit_kbs = None
+            self.segment_started.emit(str(vod["id"]), segment, count)
+            start = segment * SEGMENT_SECONDS
+            segment_duration = min(SEGMENT_SECONDS, duration - start)
+            target = folder / f"{segment_title_stem(vod, segment)}.mp4"
+            if target.is_file() and target.stat().st_size:
+                vod.setdefault("segments_done", []).append(segment)
+                self.segment_done.emit(str(vod["id"]), segment)
+                continue
+            staging = folder / f".tubesage-episode-{segment + 1:03d}.mp4"
+            staging.unlink(missing_ok=True)
+            self.progress.emit(
+                f"{vod['title']} — splitting full VOD into E{segment + 1}/{count}")
+            args = [str(mgr.ffmpeg_bin()), "-y", "-hide_banner", "-ss",
+                    format_timestamp(start), "-i", str(output), "-t",
+                    str(segment_duration), "-map", "0", "-c", "copy",
+                    "-avoid_negative_ts", "make_zero", "-movflags", "+faststart",
+                    str(staging)]
+            code, failed, window_closed = self._run_process(args)
+            if self._cancel or self._pause_requested or window_closed:
+                staging.unlink(missing_ok=True)
+                return "", window_closed
+            if failed or code or not staging.is_file() or not staging.stat().st_size:
+                staging.unlink(missing_ok=True)
+                return failed or f"Could not split E{segment + 1} from the full VOD (ffmpeg exit {code})", False
+            if target.exists():
+                staging.unlink(missing_ok=True)
+                return f"Completed output already exists: {target.name}", False
+            staging.replace(target)
+            vod.setdefault("segments_done", []).append(segment)
+            self.segment_done.emit(str(vod["id"]), segment)
+
+        output.unlink(missing_ok=True)
+        for partial in folder.glob(f"{prefix}.*"):
+            if partial.is_file() and partial.name.endswith((".part", ".ytdl")):
+                partial.unlink(missing_ok=True)
+        return "", False
+
     def run(self):
         exe = mgr.ytdlp_path()
         if not exe.exists():
@@ -761,9 +866,24 @@ class ArchiveDownloadWorker(QThread):
             folder.mkdir(parents=True, exist_ok=True)
             duration = int(vod.get("duration") or SEGMENT_SECONDS)
             count = max(1, (duration + SEGMENT_SECONDS - 1) // SEGMENT_SECONDS)
-            self.changed.emit(vod["id"], "downloading", "Downloading six-hour segments")
+            has_segment_work = any(
+                segment_files(folder, vod, segment)
+                or any(path.is_file() and path.stat().st_size
+                       for path in checkpoint_workspace(folder, segment).glob("checkpoint-*.mp4"))
+                for segment in range(count))
+            whole_vod_mode = duration <= WHOLE_VOD_MAX_SECONDS and not has_segment_work
             failed = ""
-            segment_order = list(range(count))
+            window_closed = False
+            if whole_vod_mode:
+                self.changed.emit(
+                    vod["id"], "downloading",
+                    "Downloading the complete VOD, then splitting into six-hour episodes")
+                failed, window_closed = self._download_whole_vod(
+                    exe, vod, folder, duration, count)
+            else:
+                self.changed.emit(vod["id"], "downloading", "Downloading six-hour segments")
+            segment_order = (list(range(count))
+                             if not whole_vod_mode else [])
             for segment in segment_order:
                 if self._cancel or not self._wait_for_window():
                     break
