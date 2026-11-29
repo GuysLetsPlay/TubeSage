@@ -6,6 +6,7 @@ import os
 import queue
 import re
 import shutil
+import socket
 import subprocess
 import threading
 import time
@@ -427,6 +428,143 @@ def stop_process_tree(process: subprocess.Popen | None) -> None:
             pass
 
 
+class _RateLimitedConnectProxy:
+    """Throttle aggregate HTTPS bytes for FFmpeg external HLS downloads."""
+
+    def __init__(self, bytes_per_second: int):
+        self._rate = max(1, int(bytes_per_second))
+        self._burst = max(16 * 1024, min(self._rate // 10, 256 * 1024))
+        self._tokens = float(self._burst)
+        self._last_refill = time.monotonic()
+        self._rate_lock = threading.Lock()
+        self._connections_lock = threading.Lock()
+        self._connections: set[socket.socket] = set()
+        self._stopping = threading.Event()
+        self._listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self._listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self._listener.bind(("127.0.0.1", 0))
+        self._listener.listen(32)
+        self._listener.settimeout(0.5)
+        self.url = f"http://127.0.0.1:{self._listener.getsockname()[1]}"
+        self._thread = threading.Thread(target=self._serve, daemon=True)
+        self._thread.start()
+
+    def set_rate(self, bytes_per_second: int):
+        with self._rate_lock:
+            self._rate = max(1, int(bytes_per_second))
+            self._burst = max(16 * 1024, min(self._rate // 10, 256 * 1024))
+            self._tokens = min(self._tokens, float(self._burst))
+
+    def _take_tokens(self, amount: int):
+        remaining = amount
+        while remaining > 0 and not self._stopping.is_set():
+            with self._rate_lock:
+                now = time.monotonic()
+                self._tokens = min(
+                    float(self._burst),
+                    self._tokens + (now - self._last_refill) * self._rate)
+                self._last_refill = now
+                granted = min(remaining, int(self._tokens))
+                if granted:
+                    self._tokens -= granted
+                    remaining -= granted
+                delay = min(0.1, max(0.001, (remaining - self._tokens) / self._rate))
+            if remaining:
+                self._stopping.wait(delay)
+
+    @staticmethod
+    def _close(sock: socket.socket | None):
+        if sock is None:
+            return
+        try:
+            sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        try:
+            sock.close()
+        except OSError:
+            pass
+
+    def _handle(self, client: socket.socket):
+        upstream = None
+        try:
+            client.settimeout(10)
+            request = bytearray()
+            while b"\r\n\r\n" not in request and len(request) < 16 * 1024:
+                chunk = client.recv(4096)
+                if not chunk:
+                    return
+                request.extend(chunk)
+            first_line = bytes(request).split(b"\r\n", 1)[0].decode(
+                "ascii", errors="replace")
+            match = re.fullmatch(r"CONNECT\s+(\[[^\]]+\]|[^:\s]+):(\d+)\s+HTTP/\d(?:\.\d)?",
+                                 first_line, flags=re.IGNORECASE)
+            if not match:
+                client.sendall(b"HTTP/1.1 501 Unsupported proxy request\r\nConnection: close\r\n\r\n")
+                return
+            host = match.group(1).strip("[]")
+            port = int(match.group(2))
+            upstream = socket.create_connection((host, port), timeout=15)
+            client.sendall(b"HTTP/1.1 200 Connection established\r\n\r\n")
+            client.settimeout(None)
+            upstream.settimeout(None)
+            directions = ((client, upstream, False), (upstream, client, True))
+
+            def relay(source: socket.socket, target: socket.socket, limited: bool):
+                try:
+                    while not self._stopping.is_set():
+                        data = source.recv(64 * 1024)
+                        if not data:
+                            break
+                        if limited:
+                            self._take_tokens(len(data))
+                        target.sendall(data)
+                except OSError:
+                    pass
+                finally:
+                    try:
+                        target.shutdown(socket.SHUT_WR)
+                    except OSError:
+                        pass
+
+            relays = [threading.Thread(target=relay, args=direction, daemon=True)
+                      for direction in directions]
+            for thread in relays:
+                thread.start()
+            for thread in relays:
+                thread.join()
+        except (OSError, ValueError):
+            pass
+        finally:
+            self._close(upstream)
+            self._close(client)
+            with self._connections_lock:
+                self._connections.discard(client)
+                if upstream:
+                    self._connections.discard(upstream)
+
+    def _serve(self):
+        while not self._stopping.is_set():
+            try:
+                client, _address = self._listener.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            with self._connections_lock:
+                self._connections.add(client)
+            threading.Thread(target=self._handle, args=(client,), daemon=True).start()
+
+    def close(self):
+        self._stopping.set()
+        self._close(self._listener)
+        with self._connections_lock:
+            connections = list(self._connections)
+        for connection in connections:
+            self._close(connection)
+        self._thread.join(timeout=2)
+
+
 class ArchiveDownloadWorker(QThread):
     changed = Signal(str, str, str)  # VOD id, state, message
     segment_started = Signal(str, int, int)  # VOD id, zero-based segment, total segments
@@ -451,6 +589,8 @@ class ArchiveDownloadWorker(QThread):
         self._pause_requested = False
         self._processes: set[subprocess.Popen] = set()
         self._process_lock = threading.Lock()
+        self._rate_proxy_lock = threading.Lock()
+        self._rate_proxy: _RateLimitedConnectProxy | None = None
         self._rate_lock = threading.Lock()
         # Rate is measured from changing bytes anywhere in each active
         # checkpoint workspace. yt-dlp's .part file can be only a tiny
@@ -470,6 +610,23 @@ class ArchiveDownloadWorker(QThread):
     def set_speed_limit_for_next_download(self, speed_limit_kbs: int) -> None:
         """Stage a new limit for the next six-hour archive segment."""
         self._next_download_speed_limit_kbs = max(0, int(speed_limit_kbs))
+
+    def _http_proxy_for_limit(self) -> str | None:
+        if self.speed_limit_kbs <= 0:
+            return None
+        with self._rate_proxy_lock:
+            if self._rate_proxy is None:
+                self._rate_proxy = _RateLimitedConnectProxy(
+                    self.speed_limit_kbs * 1000)
+            else:
+                self._rate_proxy.set_rate(self.speed_limit_kbs * 1000)
+            return self._rate_proxy.url
+
+    def _close_rate_proxy(self):
+        with self._rate_proxy_lock:
+            proxy, self._rate_proxy = self._rate_proxy, None
+        if proxy:
+            proxy.close()
 
     def cancel(self):
         self._cancel = True
@@ -798,7 +955,10 @@ class ArchiveDownloadWorker(QThread):
         args = [str(exe), "--newline", "--continue", "--no-playlist",
                 "--download-sections", f"*{format_timestamp(start)}-{format_timestamp(finish)}",
                 "--no-force-keyframes-at-cuts", "--remux-video", "mp4",
-                "--downloader-args", "ffmpeg_i:-http_multiple 1",
+                "--downloader-args",
+                f"ffmpeg_i:-http_multiple 1" + (
+                    f" -http_proxy {self._http_proxy_for_limit()}"
+                    if speed_limit_kbs else ""),
                 "-f", "bv*+ba/b", "-o", template,
                 *mgr.ensure_ffmpeg_flag(), *mgr.ensure_js_flag(), vod["url"]]
         if speed_limit_kbs:
@@ -884,7 +1044,8 @@ class ArchiveDownloadWorker(QThread):
                 f"{vod['title']} — downloading full VOD with "
                 f"{CONCURRENT_FRAGMENTS} concurrent HLS fragments; yt-dlp resumes saved fragments.")
             args = [str(exe), "--newline", "--continue", "--no-playlist",
-                    "--concurrent-fragments", str(CONCURRENT_FRAGMENTS),
+                    "--concurrent-fragments",
+                    str(1 if self.speed_limit_kbs else CONCURRENT_FRAGMENTS),
                     "--remux-video", "mp4", "-f", "bv*+ba/b",
                     "-o", str(folder / f"{prefix}.%(ext)s"),
                     *mgr.ensure_ffmpeg_flag(), *mgr.ensure_js_flag(), vod["url"]]
@@ -1119,4 +1280,5 @@ class ArchiveDownloadWorker(QThread):
                     self.changed.emit(vod["id"], "downloaded", "Ready for manual YouTube Studio upload")
             else:
                 self.changed.emit(vod["id"], "paused", "Download window closed; checkpoint will resume")
+        self._close_rate_proxy()
         self.stopped.emit()
