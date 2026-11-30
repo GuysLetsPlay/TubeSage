@@ -39,8 +39,8 @@ import ytdlp_manager as mgr
 import twitch_archive
 import twitch_api
 from downloader import DownloadWorker, Job, MetaWorker
-from twitch_archive import (ArchiveDownloadWorker, LocalVodImportWorker,
-                            VodSearchWorker)
+from twitch_archive import (ArchiveDiagnosticsWorker, ArchiveDownloadWorker,
+                            LocalVodImportWorker, VodSearchWorker)
 
 # file types the "watch now" folder-scan considers playable
 MEDIA_EXTS = {".mp4", ".mkv", ".webm", ".mov", ".avi", ".ts", ".mp3",
@@ -427,6 +427,7 @@ class MainWindow(QMainWindow):
         self.meta_worker: MetaWorker | None = None
         self.archive_search: VodSearchWorker | None = None
         self.archive_worker: ArchiveDownloadWorker | None = None
+        self.archive_diagnostics_worker: ArchiveDiagnosticsWorker | None = None
         self.archive_import_worker: LocalVodImportWorker | None = None
         self.archive_import_button: QPushButton | None = None
         self._archive_imported_count = 0
@@ -1234,9 +1235,10 @@ class MainWindow(QMainWindow):
         self.archive_resume_button = QPushButton("Resume downloads")
         self.archive_resume_button.clicked.connect(self._archive_resume)
         download_actions.addWidget(self.archive_resume_button)
-        self.archive_finish_button = QPushButton("Finish current episode now")
+        self.archive_finish_button = QPushButton("Finish Early")
         self.archive_finish_button.setToolTip(
-            "Quickly finalize the contiguous, fully downloaded 15-minute checkpoints as a short episode. "
+            "Create a playable short episode from the contiguous, fully downloaded 15-minute checkpoints. "
+            "This also works after Pause has stopped the downloader. "
             "The remaining VOD is then renumbered and split into episodes of up to six hours. "
             "Later episodes that are already finalized or uploaded prevent this change.")
         self.archive_finish_button.clicked.connect(self._archive_finish_current_episode)
@@ -1244,6 +1246,12 @@ class MainWindow(QMainWindow):
         retry_failed = QPushButton("Retry failed")
         retry_failed.clicked.connect(self._archive_retry_failed)
         download_actions.addWidget(retry_failed)
+        self.archive_diagnostics_button = QPushButton("Check archive health")
+        self.archive_diagnostics_button.setToolTip(
+            "Check saved checkpoints and episode files for empty MP4 shells, incomplete media, "
+            "and resume state. The report can be copied or saved for troubleshooting.")
+        self.archive_diagnostics_button.clicked.connect(self._archive_diagnostics)
+        download_actions.addWidget(self.archive_diagnostics_button)
         download_actions.addStretch(1)
         archive_actions.addLayout(download_actions)
         al.addWidget(selection_group)
@@ -1475,16 +1483,21 @@ class MainWindow(QMainWindow):
         uploaded = {int(value) for value in vod.get("segments_uploaded", [])}
         files = twitch_archive.segment_files(folder, vod, segment)
         if (segment in done or segment in uploaded
-                or any(not path.name.endswith((".part", ".ytdl")) for path in files)):
+                or any(not path.name.endswith((".part", ".ytdl"))
+                       and twitch_archive.segment_file_is_complete(path, vod, segment)
+                       for path in files)):
             return segment_seconds, segment_seconds, checkpoint_total
 
         workspace = twitch_archive.checkpoint_workspace(folder, segment)
         completed_ids = {
             int(match.group(1))
             for path in workspace.glob("checkpoint-*.mp4")
-            if path.is_file() and path.stat().st_size
+            if path.is_file()
             and (match := re.fullmatch(r"checkpoint-(\d+)\.mp4", path.name))
             and 0 <= int(match.group(1)) < checkpoint_total
+            and twitch_archive.checkpoint_is_complete(
+                path, min(twitch_archive.CHECKPOINT_SECONDS,
+                          segment_seconds - int(match.group(1)) * twitch_archive.CHECKPOINT_SECONDS))
         }
         complete_seconds = len(completed_ids) * twitch_archive.CHECKPOINT_SECONDS
         active_seconds = sum(
@@ -1571,13 +1584,16 @@ class MainWindow(QMainWindow):
             self._archive_segment_downloaded_seconds(vod, segment, folder))
         checkpoint_done = min(
             checkpoint_total,
-            twitch_archive.completed_checkpoints(folder, segment))
+            twitch_archive.completed_checkpoints(folder, segment, vod))
         workspace = twitch_archive.checkpoint_workspace(folder, segment)
         completed_ids = {
             int(match.group(1))
             for path in workspace.glob("checkpoint-*.mp4")
-            if path.is_file() and path.stat().st_size
+            if path.is_file()
             and (match := re.fullmatch(r"checkpoint-(\d+)\.mp4", path.name))
+            and twitch_archive.checkpoint_is_complete(
+                    path, min(twitch_archive.CHECKPOINT_SECONDS,
+                              segment_seconds - int(match.group(1)) * twitch_archive.CHECKPOINT_SECONDS))
         }
         active_seconds = sum(
             seconds for (vod_id, current_segment, checkpoint), seconds
@@ -1768,9 +1784,11 @@ class MainWindow(QMainWindow):
             partial_segments = []
             for segment in range(count):
                 files = twitch_archive.segment_files(folder, vod, segment)
-                checkpoint_done = twitch_archive.completed_checkpoints(folder, segment)
+                checkpoint_done = twitch_archive.completed_checkpoints(folder, segment, vod)
                 checkpoint_total = twitch_archive.segment_checkpoint_count(vod, segment)
-                if any(not path.name.endswith((".part", ".ytdl")) for path in files):
+                if any(not path.name.endswith((".part", ".ytdl"))
+                       and twitch_archive.segment_file_is_complete(path, vod, segment)
+                       for path in files):
                     done.add(segment)
                 if (any(path.name.endswith(".part") for path in files)
                         or 0 < checkpoint_done < checkpoint_total):
@@ -1779,6 +1797,7 @@ class MainWindow(QMainWindow):
                 for segment in range(count):
                     files = twitch_archive.segment_files(folder, vod, segment)
                     if (not any(not path.name.endswith((".part", ".ytdl"))
+                                and twitch_archive.segment_file_is_complete(path, vod, segment)
                                 for path in files)
                             and segment not in uploaded):
                         done.discard(segment)
@@ -2067,9 +2086,11 @@ class MainWindow(QMainWindow):
             for segment in range(count):
                 files = twitch_archive.segment_files(folder, vod, segment)
                 checkpoint_total = twitch_archive.segment_checkpoint_count(vod, segment)
-                checkpoint_done = twitch_archive.completed_checkpoints(folder, segment)
+                checkpoint_done = twitch_archive.completed_checkpoints(folder, segment, vod)
                 downloaded = segment in done or any(
-                    not path.name.endswith((".part", ".ytdl")) for path in files)
+                    not path.name.endswith((".part", ".ytdl"))
+                    and twitch_archive.segment_file_is_complete(path, vod, segment)
+                    for path in files)
                 if downloaded:
                     done.add(segment)
                 label = f"E{segment + 1}"
@@ -2165,7 +2186,7 @@ class MainWindow(QMainWindow):
             self.archive_current.setText(
                 f"{verb}: {active.get('title', '')} ({active.get('date', '')}) - "
                 f"E{segment + 1}/{total} - "
-                f"checkpoint {twitch_archive.completed_checkpoints(twitch_archive.vod_folder(self._archive_settings().get('output_dir', ''), active), segment)}/"
+                f"checkpoint {twitch_archive.completed_checkpoints(twitch_archive.vod_folder(self._archive_settings().get('output_dir', ''), active), segment, active)}/"
                 f"{twitch_archive.segment_checkpoint_count(active, segment)} - "
                 f"Twitch VOD ID {str(active.get('id', '')).removeprefix('v')}")
             self.archive_current.setToolTip(self.archive_current.text())
@@ -2271,7 +2292,9 @@ class MainWindow(QMainWindow):
         if downloaded:
             files = twitch_archive.segment_files(twitch_archive.vod_folder(a["output_dir"], vod),
                                                  vod, segment)
-            if not any(not path.name.endswith((".part", ".ytdl")) for path in files):
+            if not any(not path.name.endswith((".part", ".ytdl"))
+                       and twitch_archive.segment_file_is_complete(path, vod, segment)
+                       for path in files):
                 QMessageBox.information(self, "TubeSage", "The completed segment file was not found.")
                 self._refresh_archive_table()
                 return
@@ -2586,16 +2609,115 @@ class MainWindow(QMainWindow):
             self._archive_tick()
 
     def _archive_finish_current_episode(self):
-        if not self.archive_worker or not self.archive_worker.isRunning():
-            self.archive_status.setText("No active Twitch episode to finish.")
+        if self.archive_worker and self.archive_worker.isRunning():
+            if self.archive_worker.finish_current_episode():
+                self.archive_finish_button.setEnabled(False)
+                self.archive_status.setText(
+                    "Stopping checkpoint downloads and assembling the complete saved part.")
+            else:
+                self.archive_status.setText(
+                    "The active episode is already being assembled or cannot be safely changed.")
             return
-        if not self.archive_worker.finish_current_episode():
+        a = self._archive_settings()
+        active = a.get("active_segment")
+        vod_id = str(active.get("vod_id", "")) if isinstance(active, dict) else ""
+        _archive, vod = self._archive_find_vod(vod_id) if vod_id else (a, None)
+        if vod is None:
+            vod = next((item for item in a.get("vods", [])
+                        if item.get("selected") and item.get("current_segment") is not None
+                        and item.get("status") in ("paused", "error", "queued")), None)
+            if vod:
+                vod_id = str(vod.get("id", ""))
+        if not vod:
             self.archive_status.setText(
-                "Wait until a Twitch episode is actively downloading, then finish it.")
+                "No paused episode with saved checkpoints is available to finish.")
             return
+        segment = (int(active.get("segment", vod.get("current_segment", 0)))
+                   if isinstance(active, dict) and str(active.get("vod_id")) == vod_id
+                   else int(vod.get("current_segment", 0)))
+        vod["selected"] = True
+        self._resume_after_pause = False
+        self.archive_worker = ArchiveDownloadWorker(
+            [dict(vod)], a["output_dir"], a["start_time"], a["end_time"],
+            float(a["max_gb"]), int(SETTINGS.get("download_speed_limit_kbs", 0)),
+            str(a.get("window_finish", "finish_segment")), self,
+            finish_only=(vod_id, segment))
+        self._connect_archive_worker(self.archive_worker)
         self.archive_finish_button.setEnabled(False)
         self.archive_status.setText(
-            "Stopping checkpoint downloads and assembling the completed contiguous part…")
+            f"Validating saved checkpoints and finishing E{segment + 1}.")
+        self.archive_worker.start()
+
+    def _archive_diagnostics(self):
+        if (self.archive_diagnostics_worker
+                and self.archive_diagnostics_worker.isRunning()):
+            return
+        a = self._archive_settings()
+        active = a.get("active_segment")
+        relevant = [vod for vod in a.get("vods", [])
+                    if vod.get("selected") or vod.get("status") in
+                    ("downloading", "paused", "error")]
+        if not relevant:
+            QMessageBox.information(self, "Archive health", "There are no selected archive VODs to inspect.")
+            return
+        self.archive_diagnostics_button.setEnabled(False)
+        self.archive_status.setText("Checking saved archive files...")
+        self.archive_diagnostics_worker = ArchiveDiagnosticsWorker(
+            [dict(vod) for vod in relevant], a.get("output_dir", ""),
+            bool(a.get("paused", False)), active,
+            int(SETTINGS.get("download_speed_limit_kbs", 0)),
+            (str(a.get("start_time", "")), str(a.get("end_time", ""))), self)
+        self.archive_diagnostics_worker.progress.connect(self.archive_status.setText)
+        self.archive_diagnostics_worker.report_ready.connect(self._show_archive_diagnostics)
+        self.archive_diagnostics_worker.finished.connect(
+            lambda: self.archive_diagnostics_button.setEnabled(True))
+        self.archive_diagnostics_worker.start()
+
+    def _show_archive_diagnostics(self, report: str):
+        dialog = QDialog(self)
+        dialog.setWindowTitle("TubeSage archive health report")
+        dialog.resize(760, 560)
+        layout = QVBoxLayout(dialog)
+        text = QPlainTextEdit()
+        text.setReadOnly(True)
+        text.setPlainText(report)
+        layout.addWidget(text)
+        buttons = QHBoxLayout()
+        copy = QPushButton("Copy report")
+        copy.clicked.connect(lambda: QApplication.clipboard().setText(report))
+        buttons.addWidget(copy)
+        save = QPushButton("Save report...")
+        save.clicked.connect(lambda: self._save_archive_diagnostics(report))
+        buttons.addWidget(save)
+        buttons.addStretch(1)
+        close = QPushButton("Close")
+        close.clicked.connect(dialog.accept)
+        buttons.addWidget(close)
+        layout.addLayout(buttons)
+        dialog.exec()
+
+    def _save_archive_diagnostics(self, report: str):
+        path, _filter = QFileDialog.getSaveFileName(
+            self, "Save archive health report", "TubeSage-archive-health.txt",
+            "Text files (*.txt)")
+        if not path:
+            return
+        try:
+            Path(path).write_text(report, encoding="utf-8")
+        except OSError as exc:
+            QMessageBox.warning(self, "Archive health", f"Could not save report: {exc}")
+
+    def _connect_archive_worker(self, worker: ArchiveDownloadWorker):
+        worker.progress.connect(self._archive_progress_changed)
+        worker.download_speed.connect(self._archive_download_speed_changed)
+        worker.checkpoint_started.connect(self._archive_checkpoint_started)
+        worker.checkpoint_progress.connect(self._archive_checkpoint_progress)
+        worker.segment_started.connect(self._archive_segment_started)
+        worker.changed.connect(self._archive_state_changed)
+        worker.segment_done.connect(self._archive_segment_done)
+        worker.segment_rebased.connect(self._archive_segment_rebased)
+        worker.stopped.connect(self._archive_worker_stopped)
+        worker.finished.connect(self._archive_worker_finished)
 
     def _archive_segment_rebased(self, vod_id: str, plan: dict):
         a, vod = self._archive_find_vod(vod_id)
@@ -2642,7 +2764,9 @@ class MainWindow(QMainWindow):
             folder = twitch_archive.vod_folder(a.get("output_dir", ""), vod)
             for segment in range(count):
                 files = twitch_archive.segment_files(folder, vod, segment)
-                if any(not path.name.endswith((".part", ".ytdl")) for path in files):
+                if any(not path.name.endswith((".part", ".ytdl"))
+                       and twitch_archive.segment_file_is_complete(path, vod, segment)
+                       for path in files):
                     complete.add(segment)
             normalized = sorted(complete)
             if normalized != sorted(int(i) for i in vod.get("segments_done", [])):
@@ -2675,18 +2799,7 @@ class MainWindow(QMainWindow):
             pending, a["output_dir"], a["start_time"], a["end_time"],
             float(a["max_gb"]), int(SETTINGS.get("download_speed_limit_kbs", 0)),
             str(a.get("window_finish", "finish_segment")), self)
-        self.archive_worker.progress.connect(self._archive_progress_changed)
-        self.archive_worker.download_speed.connect(self._archive_download_speed_changed)
-        self.archive_worker.checkpoint_started.connect(
-            self._archive_checkpoint_started)
-        self.archive_worker.checkpoint_progress.connect(
-            self._archive_checkpoint_progress)
-        self.archive_worker.segment_started.connect(self._archive_segment_started)
-        self.archive_worker.changed.connect(self._archive_state_changed)
-        self.archive_worker.segment_done.connect(self._archive_segment_done)
-        self.archive_worker.segment_rebased.connect(self._archive_segment_rebased)
-        self.archive_worker.stopped.connect(self._archive_worker_stopped)
-        self.archive_worker.finished.connect(self._archive_worker_finished)
+        self._connect_archive_worker(self.archive_worker)
         self.archive_worker.start()
         self._refresh_speed_limit_status()
 
@@ -2737,6 +2850,9 @@ class MainWindow(QMainWindow):
             return
         if self._resume_after_pause and not self._archive_settings().get("paused", False):
             self._resume_after_pause = False
+            QTimer.singleShot(0, self._archive_tick)
+        elif (self.archive_worker and self.archive_worker.finish_completed
+              and not self._archive_settings().get("paused", False)):
             QTimer.singleShot(0, self._archive_tick)
 
     def _rename_stream_id_segments(self):

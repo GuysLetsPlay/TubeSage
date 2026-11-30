@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import functools
 import os
 import queue
 import re
@@ -87,11 +88,87 @@ def checkpoint_workspace(folder: Path, segment: int) -> Path:
     return folder / ".tubesage-checkpoints" / f"segment-{segment + 1:03d}"
 
 
-def completed_checkpoints(folder: Path, segment: int) -> int:
+def checkpoint_duration(path: Path) -> float | None:
+    """Return the readable media duration, or None for an empty/broken MP4 shell."""
+    try:
+        stat = path.stat()
+    except OSError:
+        return None
+    return _checkpoint_duration_cached(str(path), stat.st_size, stat.st_mtime_ns)
+
+
+@functools.lru_cache(maxsize=4096)
+def _checkpoint_duration_cached(path: str, size: int, mtime_ns: int) -> float | None:
+    ffprobe = mgr.ffmpeg_bin().with_name("ffprobe.exe")
+    if not ffprobe.is_file() or size < 1024:
+        return None
+    try:
+        result = subprocess.run(
+            [str(ffprobe), "-v", "error", "-show_entries", "format=duration",
+             "-of", "default=noprint_wrappers=1:nokey=1", path],
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            timeout=45, creationflags=subprocess.CREATE_NO_WINDOW)
+        if result.returncode:
+            return None
+        duration = float(result.stdout.strip())
+        return duration if math.isfinite(duration) and duration > 0 else None
+    except (OSError, subprocess.SubprocessError, TypeError, ValueError):
+        return None
+
+
+def checkpoint_is_complete(path: Path, expected_seconds: int) -> bool:
+    duration = checkpoint_duration(path)
+    return (duration is not None
+            and expected_seconds - 3 <= duration <= expected_seconds + 30)
+
+
+def segment_file_is_complete(path: Path, vod: dict, segment: int) -> bool:
+    spans = segment_spans(vod)
+    if not 0 <= segment < len(spans):
+        return False
+    expected = spans[segment][1] - spans[segment][0]
+    duration = checkpoint_duration(path)
+    return (duration is not None
+            and expected - 30 <= duration <= expected + 60)
+
+
+def video_frame_step(path: Path) -> float:
+    """Estimate one video frame in the stream time base for timestamp repair."""
+    ffprobe = mgr.ffmpeg_bin().with_name("ffprobe.exe")
+    result = subprocess.run(
+        [str(ffprobe), "-v", "error", "-select_streams", "v:0",
+         "-show_entries", "stream=avg_frame_rate,time_base", "-of", "json", str(path)],
+        capture_output=True, text=True, encoding="utf-8", errors="replace",
+        timeout=45, creationflags=subprocess.CREATE_NO_WINDOW)
+    if result.returncode:
+        raise RuntimeError(result.stderr.strip()[-1000:] or "ffprobe could not read video timing.")
+    streams = json.loads(result.stdout).get("streams", [])
+    if not streams:
+        raise RuntimeError("The checkpoint has no readable video stream.")
+    numerator, denominator = map(int, streams[0]["avg_frame_rate"].split("/"))
+    tb_num, tb_den = map(int, streams[0]["time_base"].split("/"))
+    if min(numerator, denominator, tb_num, tb_den) <= 0:
+        raise RuntimeError("The checkpoint video frame rate or time base is invalid.")
+    return (tb_den * denominator) / (tb_num * numerator)
+
+
+def completed_checkpoints(folder: Path, segment: int,
+                          vod: dict | None = None) -> int:
     workspace = checkpoint_workspace(folder, segment)
     try:
-        return sum(1 for path in workspace.glob("checkpoint-*.mp4")
-                   if path.is_file() and path.stat().st_size > 0)
+        if vod is None:
+            return sum(1 for path in workspace.glob("checkpoint-*.mp4")
+                       if path.is_file() and path.stat().st_size >= 1024)
+        start, finish = segment_spans(vod)[segment]
+        count = segment_checkpoint_count(vod, segment)
+        valid = 0
+        for index in range(count):
+            expected = min(CHECKPOINT_SECONDS,
+                           finish - start - index * CHECKPOINT_SECONDS)
+            path = workspace / f"checkpoint-{index:03d}.mp4"
+            if expected > 0 and checkpoint_is_complete(path, expected):
+                valid += 1
+        return valid
     except OSError:
         return 0
 
@@ -308,6 +385,135 @@ class VodSearchWorker(QThread):
                 output[-1]["status"] = "live"
         output.sort(key=lambda item: (item["date"], item["id"]))
         self.found.emit(output)
+
+
+class ArchiveDiagnosticsWorker(QThread):
+    report_ready = Signal(str)
+    progress = Signal(str)
+
+    def __init__(self, vods: list[dict], output_root: str,
+                 archive_paused: bool, active_segment: dict | None = None,
+                 speed_limit_kbs: int = 0, download_window: tuple[str, str] = ("", ""),
+                 parent=None):
+        super().__init__(parent)
+        self.vods = vods
+        self.output_root = Path(output_root)
+        self.archive_paused = archive_paused
+        self.active_segment = active_segment or {}
+        self.speed_limit_kbs = max(0, int(speed_limit_kbs))
+        self.download_window = download_window
+
+    def run(self):
+        lines = [
+            "TubeSage archive health report",
+            f"Archive downloads paused: {'yes' if self.archive_paused else 'no'}",
+            (f"Saved active episode: {self.active_segment.get('vod_id')} / "
+             f"E{int(self.active_segment.get('segment', -1)) + 1}"
+             if self.active_segment else "Saved active episode: none"),
+            "",
+        ]
+        try:
+            download_processes = [
+                {"name": process.name(), "cmdline": process.cmdline()}
+                for process in psutil.Process(os.getpid()).children(recursive=True)
+                if process.name().lower() in ("yt-dlp.exe", "ffmpeg.exe")]
+            process_count = len(download_processes)
+            process_limits = []
+            for process in download_processes:
+                command = process.get("cmdline") or []
+                for index, value in enumerate(command[:-1]):
+                    if value == "--limit-rate":
+                        try:
+                            process_limits.append(int(command[index + 1]))
+                        except (TypeError, ValueError):
+                            pass
+                        break
+        except (OSError, RuntimeError, psutil.Error):
+            process_count = 0
+            process_limits = []
+        lines.append(f"Visible yt-dlp/FFmpeg processes: {process_count}")
+        configured_limit = (f"{self.speed_limit_kbs:,} KB/s"
+                            if self.speed_limit_kbs else "unlimited")
+        lines.append(f"Configured download speed limit: {configured_limit}")
+        if process_limits:
+            lines.append(
+                f"Observed yt-dlp checkpoint limits total: "
+                f"{sum(process_limits):,} bytes/s across {len(process_limits)} process(es)")
+        if all(self.download_window):
+            lines.append(f"Scheduled download window: {self.download_window[0]}–{self.download_window[1]}")
+        lines.append("")
+        total_valid = total_invalid = total_missing = total_partial = 0
+        for vod in self.vods:
+            if self.isInterruptionRequested():
+                break
+            folder = vod_folder(str(self.output_root), vod)
+            spans = segment_spans(vod)
+            lines.append(
+                f"{vod.get('title', 'VOD')} [{vod.get('id')}] — "
+                f"{vod.get('status', 'unknown')}" +
+                (f"; error: {vod['error']}" if vod.get("error") else ""))
+            current_segment = vod.get("current_segment")
+            if str(self.active_segment.get("vod_id")) == str(vod.get("id")):
+                current_segment = self.active_segment.get("segment", current_segment)
+            for segment, (start, finish) in enumerate(spans):
+                workspace = checkpoint_workspace(folder, segment)
+                expected_count = segment_checkpoint_count(vod, segment)
+                valid = invalid = missing = 0
+                for index in range(expected_count):
+                    path = workspace / f"checkpoint-{index:03d}.mp4"
+                    expected = min(CHECKPOINT_SECONDS,
+                                   finish - start - index * CHECKPOINT_SECONDS)
+                    if not path.exists():
+                        missing += 1
+                    elif checkpoint_is_complete(path, expected):
+                        valid += 1
+                    else:
+                        invalid += 1
+                        duration = checkpoint_duration(path)
+                        detail = ("unreadable or no media" if duration is None
+                                  else f"only {duration / 60:.1f} min")
+                        lines.append(
+                            f"  E{segment + 1} checkpoint {index + 1}: INVALID "
+                            f"({path.stat().st_size:,} bytes; {detail})")
+                files = [path for path in segment_files(folder, vod, segment)
+                         if not path.name.endswith((".part", ".ytdl"))]
+                final_note = ""
+                if files:
+                    duration = checkpoint_duration(files[0])
+                    expected_duration = finish - start
+                    final_note = (f"; final file {files[0].name} "
+                                  + (f"({duration / 3600:.2f} h)"
+                                     if duration is not None else "(unreadable)"))
+                    if duration is None or duration < expected_duration - 3:
+                        lines.append(
+                            f"  E{segment + 1}: FINAL FILE NEEDS CHECK "
+                            f"(expected about {expected_duration / 3600:.2f} h){final_note}")
+                partials = [path for path in workspace.glob("*.part") if path.is_file()]
+                relevant = (valid or invalid or partials or files
+                            or segment == current_segment)
+                if relevant:
+                    total_valid += valid
+                    total_invalid += invalid
+                    total_missing += missing
+                    total_partial += len(partials)
+                    lines.append(
+                        f"  E{segment + 1}: checkpoints {valid}/{expected_count} valid, "
+                        f"{invalid} invalid, {missing} missing{final_note}")
+                    for path in partials:
+                        lines.append(
+                            f"    partial {path.name}: {path.stat().st_size:,} bytes")
+            lines.append("")
+            self.progress.emit(f"Checked {vod.get('title', 'VOD')}")
+        lines.extend([
+            "Summary",
+            f"Valid checkpoints: {total_valid}",
+            f"Invalid checkpoint files: {total_invalid}",
+            f"Missing checkpoints: {total_missing}",
+            f"Interrupted partial files: {total_partial}",
+            "",
+            "This check only reads files; it does not delete or alter downloads.",
+        ])
+        self.report_ready.emit("\n".join(lines))
 
 
 class LocalVodImportWorker(QThread):
@@ -622,7 +828,8 @@ class ArchiveDownloadWorker(QThread):
 
     def __init__(self, vods: list[dict], output_root: str, start_time: str,
                  end_time: str, max_gb: float, speed_limit_kbs: int = 0,
-                 window_finish: str = "finish_segment", parent=None):
+                 window_finish: str = "finish_segment", parent=None,
+                 finish_only: tuple[str, int] | None = None):
         super().__init__(parent)
         self.vods = vods
         self.output_root = Path(output_root)
@@ -631,6 +838,9 @@ class ArchiveDownloadWorker(QThread):
         self.max_bytes = max(0, int(max_gb * 1024**3))
         self.speed_limit_kbs = max(0, int(speed_limit_kbs))
         self.window_finish = window_finish
+        self.finish_only = finish_only
+        self.finish_completed = False
+        self._resume_after_finish = False
         self._next_download_speed_limit_kbs: int | None = None
         self._speed_limit_lock = threading.Lock()
         self._cancel = False
@@ -694,14 +904,17 @@ class ArchiveDownloadWorker(QThread):
         self._stop_processes()
 
     def pause(self):
+        if self._finish_requested.is_set():
+            self._resume_after_finish = False
         self._pause_requested = True
         self._stop_processes()
 
     def finish_current_episode(self) -> bool:
         """Stop current checkpoint jobs and finalize their contiguous completed prefix."""
         if (not self._segment_active.is_set() or self._assembling_segment.is_set()
-                or self._cancel or self._pause_requested):
+                or self._cancel or self._finish_requested.is_set()):
             return False
+        self._resume_after_finish = not self._pause_requested
         if self._current_vod:
             folder = vod_folder(str(self.output_root), self._current_vod)
             uploaded = {int(i) for i in self._current_vod.get("segments_uploaded", [])}
@@ -709,6 +922,7 @@ class ArchiveDownloadWorker(QThread):
                 self._current_segment + 1, len(segment_spans(self._current_vod)))
                 if index in uploaded or any(
                     path.is_file() and not path.name.endswith((".part", ".ytdl"))
+                    and segment_file_is_complete(path, self._current_vod, index)
                     for path in segment_files(folder, self._current_vod, index))]
             if future_final:
                 self.progress.emit(
@@ -718,6 +932,60 @@ class ArchiveDownloadWorker(QThread):
         self._finish_requested.set()
         self._stop_processes()
         return True
+
+    def _finish_saved_episode(self, vod: dict, segment: int) -> str:
+        folder = vod_folder(str(self.output_root), vod)
+        spans = segment_spans(vod)
+        if not 0 <= segment < len(spans):
+            return "The saved episode number is no longer available."
+        future_final = [index for index in range(segment + 1, len(spans))
+                        if index in {int(i) for i in vod.get("segments_uploaded", [])}
+                        or any(path.is_file() and not path.name.endswith((".part", ".ytdl"))
+                               and segment_file_is_complete(path, vod, index)
+                               for path in segment_files(folder, vod, index))]
+        if future_final:
+            return ("Cannot insert a short episode because later episodes are already finalized or uploaded: "
+                    + ", ".join(f"E{i + 1}" for i in future_final))
+        start, finish = spans[segment]
+        workspace = checkpoint_workspace(folder, segment)
+        count = segment_checkpoint_count(vod, segment)
+        chunks = [workspace / f"checkpoint-{index:03d}.mp4" for index in range(count)]
+        valid_prefix = 0
+        for index, path in enumerate(chunks):
+            expected = min(CHECKPOINT_SECONDS, finish - start - index * CHECKPOINT_SECONDS)
+            if expected > 0 and checkpoint_is_complete(path, expected):
+                valid_prefix += 1
+            elif path.exists() and path.suffix == ".mp4":
+                # Interrupted FFmpeg often leaves an empty MP4 container; it is
+                # safe to discard because it contains no complete checkpoint.
+                path.unlink(missing_ok=True)
+        if not valid_prefix:
+            return ("No complete 15-minute checkpoint is available yet. Resume the download, "
+                    "then use Finish Early after at least one checkpoint completes.")
+        chunks = chunks[:valid_prefix]
+        prefix_seconds = sum(min(
+            CHECKPOINT_SECONDS, finish - start - index * CHECKPOINT_SECONDS)
+            for index in range(valid_prefix))
+        assembled, error, _window_closed = self._assemble_segment(
+            vod, segment, chunks, folder, workspace, prefix_seconds)
+        if not assembled:
+            return error or f"Could not assemble E{segment + 1}."
+        cutoff = start + prefix_seconds
+        error = self._rebase_after_early_finish(
+            vod, folder, spans, segment, cutoff)
+        if error:
+            return error
+        self.segment_rebased.emit(str(vod["id"]), {
+            "segment_lengths": list(vod["segment_lengths"]),
+            "segments_done": list(vod.get("segments_done", [])) + [segment],
+            "segments_uploaded": list(vod.get("segments_uploaded", [])),
+            "current_segment": segment + 1,
+            "cutoff": cutoff,
+        })
+        self.segment_done.emit(str(vod["id"]), segment)
+        self.changed.emit(str(vod["id"]), "paused", "Finished a short episode from saved checkpoints")
+        self.finish_completed = True
+        return ""
 
     def _stop_processes(self) -> None:
         with self._process_lock:
@@ -843,7 +1111,7 @@ class ArchiveDownloadWorker(QThread):
                     for name, stats in
                     (psutil.net_io_counters(pernic=True) or {}).items()
                 }
-            except (OSError, RuntimeError):
+            except (OSError, RuntimeError, psutil.Error):
                 return self._adapter_receive_rate
             elapsed = now - self._adapter_sample_time
             rates = []
@@ -919,7 +1187,7 @@ class ArchiveDownloadWorker(QThread):
                 while True:
                     try:
                         data = os.read(process.stdout.fileno(), 4096)
-                    except OSError:
+                    except (OSError, ValueError):
                         break
                     if not data:
                         break
@@ -1040,6 +1308,8 @@ class ArchiveDownloadWorker(QThread):
                 failed = "Storage allowance reached"
             return code, failed, window_closed
         except Exception as exc:
+            if process and process.poll() is None:
+                stop_process_tree(process)
             return 1, str(exc), window_closed
         finally:
             if process:
@@ -1097,12 +1367,20 @@ class ArchiveDownloadWorker(QThread):
             checkpoint_context=(str(vod["id"]), segment, checkpoint, finish - start))
 
     def _assemble_segment(self, vod: dict, segment: int, chunks: list[Path],
-                          folder: Path, workspace: Path):
+                          folder: Path, workspace: Path,
+                          expected_seconds: int | None = None):
         concat_list = workspace / "concat.txt"
         concat_list.write_text("".join(f"file '{chunk.name}'\n" for chunk in chunks),
                                encoding="utf-8")
         staging = workspace / "assembled.mp4"
         staging.unlink(missing_ok=True)
+        if expected_seconds is None:
+            start, finish = segment_spans(vod)[segment]
+            expected_seconds = finish - start
+        try:
+            frame_step = max(1, round(video_frame_step(chunks[0])))
+        except (OSError, RuntimeError, ValueError, KeyError, ZeroDivisionError) as exc:
+            return False, f"Could not read checkpoint video timing: {exc}", False
         args = [str(mgr.ffmpeg_bin()), "-y", "-hide_banner", "-f", "concat",
                 "-safe", "1", "-i", concat_list.name, "-map", "0", "-c", "copy",
                 # FFmpeg's range-cut files can carry Twitch's original HLS
@@ -1111,7 +1389,10 @@ class ArchiveDownloadWorker(QThread):
                 # track even though the audio and downloaded media are six
                 # hours long. Rebuild presentation timestamps from each
                 # packet's duration while retaining H.264 composition offsets.
-                "-bsf:v", "setts=pts=N*max(DURATION,1)+PTS-DTS:dts=N*max(DURATION,1)",
+                # Reset each video packet to a constant frame step while retaining
+                # its composition offset. Use the source time base and average frame
+                # rate; multiplying by packet duration accumulated timing errors.
+                "-bsf:v", f"setts=pts=N*{frame_step}+PTS-DTS:dts=N*{frame_step}",
                 "-movflags", "+faststart", staging.name]
         code, failed, window_closed = self._run_process(args, cwd=workspace)
         if self._cancel or self._pause_requested or window_closed:
@@ -1119,6 +1400,14 @@ class ArchiveDownloadWorker(QThread):
             return False, failed, window_closed
         if code:
             return False, failed or f"Could not assemble E{segment + 1} (ffmpeg exit {code}).", False
+        duration = checkpoint_duration(staging)
+        if (duration is None
+                or not expected_seconds - 3 <= duration <= expected_seconds + 30):
+            staging.unlink(missing_ok=True)
+            return (False, failed or
+                    f"FFmpeg produced an unreadable or incomplete E{segment + 1} file "
+                    f"({duration if duration is not None else 'no duration'} seconds; "
+                    f"expected about {expected_seconds}).", False)
         target = folder / f"{segment_title_stem(vod, segment)}.mp4"
         if target.exists():
             staging.unlink(missing_ok=True)
@@ -1236,13 +1525,14 @@ class ArchiveDownloadWorker(QThread):
 
     def _rebase_after_early_finish(self, vod: dict, folder: Path,
                                    old_spans: list[tuple[int, int]], segment: int,
-                                   cutoff: int, prefix_count: int) -> str:
+                                   cutoff: int) -> str:
         """Insert the short episode and shift only resumable checkpoint media."""
         uploaded = {int(i) for i in vod.get("segments_uploaded", [])}
         done = {int(i) for i in vod.get("segments_done", [])}
         future_final = [index for index in range(segment + 1, len(old_spans))
                         if index in uploaded or any(
                             path.is_file() and not path.name.endswith((".part", ".ytdl"))
+                            and segment_file_is_complete(path, vod, index)
                             for path in segment_files(folder, vod, index))]
         if future_final:
             return ("Cannot insert an episode while later episodes are already finalized or uploaded: "
@@ -1260,13 +1550,19 @@ class ArchiveDownloadWorker(QThread):
         # mapping their source timestamps into the new episode/checkpoint indexes.
         saved: list[tuple[int, Path]] = []
         for old_index in range(segment, len(old_spans)):
-            old_start, _ = old_spans[old_index]
+            old_start, old_finish = old_spans[old_index]
             workspace = checkpoint_workspace(folder, old_index)
             for path in workspace.glob("checkpoint-*.mp4"):
                 match = re.fullmatch(r"checkpoint-(\d+)\.mp4", path.name)
-                if not match or not path.is_file() or not path.stat().st_size:
+                if not match or not path.is_file():
                     continue
-                absolute = old_start + int(match.group(1)) * CHECKPOINT_SECONDS
+                checkpoint = int(match.group(1))
+                checkpoint_start = old_start + checkpoint * CHECKPOINT_SECONDS
+                expected = min(CHECKPOINT_SECONDS, old_finish - checkpoint_start)
+                if expected <= 0 or not checkpoint_is_complete(path, expected):
+                    path.unlink(missing_ok=True)
+                    continue
+                absolute = checkpoint_start
                 if absolute >= cutoff:
                     saved.append((absolute, path))
         temporary = checkpoint_workspace(folder, segment).parent / "rebase-staging"
@@ -1331,6 +1627,22 @@ class ArchiveDownloadWorker(QThread):
             self.stopped.emit()
             return
         self.output_root.mkdir(parents=True, exist_ok=True)
+        if self.finish_only:
+            vod_id, segment = self.finish_only
+            vod = next((item for item in self.vods
+                        if str(item.get("id")) == str(vod_id)), None)
+            if not vod:
+                self.changed.emit(str(vod_id), "error", "The selected VOD could not be found.")
+            else:
+                self._current_vod = vod
+                self._current_segment = int(segment)
+                error = self._finish_saved_episode(vod, int(segment))
+                if error:
+                    self.changed.emit(str(vod_id), "error", error)
+                    self.progress.emit(error)
+            self._close_rate_proxy()
+            self.stopped.emit()
+            return
         for vod in self.vods:
             if self._cancel or self._pause_requested:
                 break
@@ -1384,12 +1696,24 @@ class ArchiveDownloadWorker(QThread):
                     break
                 start, finish = spans[segment]
                 final_output = folder / f"{segment_title_stem(vod, segment)}.mp4"
-                if final_output.is_file() and final_output.stat().st_size > 0:
+                workspace = checkpoint_workspace(folder, segment)
+                if (final_output.is_file()
+                        and segment_file_is_complete(final_output, vod, segment)):
                     if segment not in vod.setdefault("segments_done", []):
                         vod["segments_done"].append(segment)
                     self.segment_done.emit(str(vod["id"]), segment)
                     continue
-                workspace = checkpoint_workspace(folder, segment)
+                if final_output.exists():
+                    workspace.mkdir(parents=True, exist_ok=True)
+                    invalid_final = workspace / f"invalid-final-{uuid.uuid4().hex[:8]}.mp4"
+                    try:
+                        final_output.replace(invalid_final)
+                        self.progress.emit(
+                            f"Preserved an incomplete E{segment + 1} output in "
+                            f"{invalid_final.name}; resuming from validated checkpoints.")
+                    except OSError as exc:
+                        failed = f"Could not preserve the incomplete E{segment + 1} file: {exc}"
+                        break
                 workspace.mkdir(parents=True, exist_ok=True)
                 self._preserve_legacy_partial(folder, vod, segment, workspace)
                 checkpoint_count = segment_checkpoint_count(vod, segment)
@@ -1405,7 +1729,11 @@ class ArchiveDownloadWorker(QThread):
                 self._segment_active.set()
                 jobs = []
                 for checkpoint, chunk_path in enumerate(chunks):
-                    if not chunk_path.is_file() or not chunk_path.stat().st_size:
+                    expected = min(CHECKPOINT_SECONDS,
+                                   finish - start - checkpoint * CHECKPOINT_SECONDS)
+                    if not checkpoint_is_complete(chunk_path, expected):
+                        if chunk_path.exists() and chunk_path.suffix == ".mp4":
+                            chunk_path.unlink(missing_ok=True)
                         jobs.append((checkpoint, chunk_path))
                 self.progress.emit(
                     f"Downloading up to {CONCURRENT_CHECKPOINTS} checkpoints at once.")
@@ -1465,8 +1793,10 @@ class ArchiveDownloadWorker(QThread):
                 assembled_chunks = chunks
                 if finishing_short:
                     contiguous = 0
-                    for path in chunks:
-                        if not path.is_file() or not path.stat().st_size:
+                    for checkpoint, path in enumerate(chunks):
+                        expected = min(CHECKPOINT_SECONDS,
+                                       finish - start - checkpoint * CHECKPOINT_SECONDS)
+                        if not checkpoint_is_complete(path, expected):
                             break
                         contiguous += 1
                     assembled_chunks = chunks[:contiguous]
@@ -1475,13 +1805,21 @@ class ArchiveDownloadWorker(QThread):
                     # The flag has already stopped the download workers. Clear it
                     # before starting ffmpeg to join the safe checkpoint prefix.
                     self._finish_requested.clear()
-                if (not failed and not self._cancel and not self._pause_requested
+                    # Pause may already have stopped the network workers. Once all
+                    # futures return, let FFmpeg assemble only their complete prefix.
+                    self._pause_requested = False
+                if (not failed and not self._cancel
+                        and (finishing_short or not self._pause_requested)
                         and (finishing_short or not window_closed)
                         and all(path.is_file() and path.stat().st_size > 0
                                 for path in assembled_chunks)):
                     self._assembling_segment.set()
+                    assembled_seconds = sum(min(
+                        CHECKPOINT_SECONDS, finish - start - index * CHECKPOINT_SECONDS)
+                        for index in range(len(assembled_chunks))) if finishing_short else None
                     assembled, assemble_error, window_closed = self._assemble_segment(
-                        vod, segment, assembled_chunks, folder, workspace)
+                        vod, segment, assembled_chunks, folder, workspace,
+                        assembled_seconds)
                     self._assembling_segment.clear()
                     segment_assembled = assembled
                     if not assembled and assemble_error:
@@ -1491,7 +1829,7 @@ class ArchiveDownloadWorker(QThread):
                     cutoff = start + min(finish - start,
                                          len(assembled_chunks) * CHECKPOINT_SECONDS)
                     failed = self._rebase_after_early_finish(
-                        vod, folder, spans, segment, cutoff, len(assembled_chunks))
+                        vod, folder, spans, segment, cutoff)
                     if not failed:
                         self.segment_rebased.emit(str(vod["id"]), {
                             "segment_lengths": list(vod["segment_lengths"]),
@@ -1502,6 +1840,8 @@ class ArchiveDownloadWorker(QThread):
                         })
                         vod.setdefault("segments_done", []).append(segment)
                         self.segment_done.emit(str(vod["id"]), segment)
+                        self.finish_completed = True
+                        self._pause_requested = not self._resume_after_finish
                         break
                 if self._cancel or self._pause_requested:
                     break
@@ -1517,6 +1857,8 @@ class ArchiveDownloadWorker(QThread):
                     break
                 vod.setdefault("segments_done", []).append(segment)
                 self.segment_done.emit(str(vod["id"]), segment)
+            if self.finish_completed:
+                break
             if self._cancel:
                 self.changed.emit(vod["id"], "paused", "Paused; incomplete checkpoint will resume")
                 break
